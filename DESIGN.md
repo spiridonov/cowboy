@@ -990,8 +990,8 @@ and the classifier; per-tenant limits as replicated rows and the creation-rate c
 `DropWindow`; OTLP and protobuf push; label and series APIs; S3 (a filesystem and an in-memory bucket exist); the placement of replicas and leaders by zone (the cluster builder of the tests refuses a shard with two replicas in a zone, `--zone` tells a gateway or a node its own); dropping the
 shard split and merge of any application exercised under load; changing the key bucket bits on a running system (the format and the marks allow it, D31).
 
-**Prototype simplifications:** the final format is the classic chunk (D19), imported from a Loki checkout next to this repository
-(`../loki`, referenced by `replace` in `go.mod`); every tenant spans the whole keyspace (`keyBits = 32`); late data is accepted at
+**Prototype simplifications:** the final format is the classic chunk (D19), imported from Loki (a commit of
+its main branch, required in `go.mod`); every tenant spans the whole keyspace (`keyBits = 32`); late data is accepted at
 any age; two IdService shards and two StagingService shards by default.
 
 **Known limits:**
@@ -1105,8 +1105,9 @@ any age; two IdService shards and two StagingService shards by default.
 
 ## Appendix: verified facts
 
-* **Loki as a library.** The prototype imports `chunkenc`, `compression`, `logproto` and the log pipeline from a Loki checkout
-  (`811fabe9ce`, Go 1.27.4, the same toolchain as this repository), with the `replace` entries that Loki's own `go.mod` needs. The
+* **Loki as a library.** The prototype imports `chunkenc`, `compression`, `logproto` and the log pipeline from Loki, at
+  commit `811fabe9ce` (required in `go.mod` as a pseudo-version, which the Go proxy serves; Go 1.27.4, the same toolchain as this
+  repository), with the `replace` entries that Loki's own `go.mod` has. The
   wider surface (`logql`, `logql/syntax`, `loghttp/push`, `querier/dataobjread`, and `dataobj` with `logsobj`, `metastore` and the
   streams, logs and postings sections) built alongside Monstera in a scratch module against an older checkout (`87f5361401`); only
   `chunkenc` is used so far. Loki's v2 query engine is not in the checkout, so reads over data objects happen inside the v1 engine

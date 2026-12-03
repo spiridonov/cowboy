@@ -105,10 +105,6 @@ github.com/edsrzf/mmap-go v1.2.1-0.20241212181136-fad1cd13edbd h1:I4PrRZuNMeDP3V
 github.com/edsrzf/mmap-go v1.2.1-0.20241212181136-fad1cd13edbd/go.mod h1:19H/e8pUPLicwkyNgOykDXkJ9F0MHE+Z52B8EIth78Q=
 github.com/evrblk/fenestra v0.0.0-20260724141201-56c281e924fc h1:hK9DOUE1ev1jmBAQye8IK7Xb/lD/Z1eFeoW2hW4GgKE=
 github.com/evrblk/fenestra v0.0.0-20260724141201-56c281e924fc/go.mod h1:kYcV1aDoe0NJQBCvHUG8uGy9QsVol+LhAUiAEurGPfc=
-github.com/evrblk/monstera v0.0.0-20260925133631-cc2cf260a0f5 h1:4a1+Fn9x7uvJy0xLyhhOatz89DgjE07R8QjHIYBa79I=
-github.com/evrblk/monstera v0.0.0-20260925133631-cc2cf260a0f5/go.mod h1:dCMZWRpeMZz2ocGyzfCRvjbZ7HaAYPxeqew11GsF1dw=
-github.com/evrblk/monstera v0.0.0-20261202150118-9c56c7588a94 h1:sXxPSoMrclvjEioFkdVUjKENbGaODeHM7v0bcqgU9f0=
-github.com/evrblk/monstera v0.0.0-20261202150118-9c56c7588a94/go.mod h1:dCMZWRpeMZz2ocGyzfCRvjbZ7HaAYPxeqew11GsF1dw=
 github.com/evrblk/monstera v0.0.0-20261202171437-5c9d288aea27 h1:xj18uLAfcHn9ibGAIJT5CeXhpRSeRH++2yK48N8d5Sc=
 github.com/evrblk/monstera v0.0.0-20261202171437-5c9d288aea27/go.mod h1:dCMZWRpeMZz2ocGyzfCRvjbZ7HaAYPxeqew11GsF1dw=
 github.com/evrblk/yellowstone-common v0.0.0-20260924200624-0aa6f4575caa h1:vk9iuQjc4FZsNPo7ixX8f6FjixXdZunsgOhr8h+9DP4=
@@ -174,6 +170,10 @@ github.com/grafana/gomemcache v0.0.0-20261112174412-3f2aa5dee9f7 h1:gR9p7AtK9/Z3
 github.com/grafana/gomemcache v0.0.0-20261112174412-3f2aa5dee9f7/go.mod h1:g00ZmBwPoxdx1YsYYtMrvHkWNRbJhn7Lc0ZOaAIZX4c=
 github.com/grafana/jsonparser v0.0.0-20250909130937-5f438463be34 h1:sQ4hElLT1o+YcyfAF10AGW7nNwFuQvc2NU7qLZ6UhFc=
 github.com/grafana/jsonparser v0.0.0-20250909130937-5f438463be34/go.mod h1:796sq+UcONnSlzA3RtlBZ+b/hrerkZXiEmO8oMjyRwY=
+github.com/grafana/loki/pkg/push v0.0.0-20261021195341-fdeb199c5b0a h1:k1vr/zotonuvsHMThRgEu/4Lx3RnHyGY7EonWAIqGtM=
+github.com/grafana/loki/pkg/push v0.0.0-20261021195341-fdeb199c5b0a/go.mod h1:lnuTNBy8dbcyNRZkp1XEy55j6NdRhhwJig2jjpFIxhs=
+github.com/grafana/loki/v3 v3.0.0-20261124204938-811fabe9ce16 h1:kWOPJWrBguqYj9QzOMG6XwyM/z+YrYHGD0lYA1iafJQ=
+github.com/grafana/loki/v3 v3.0.0-20261124204938-811fabe9ce16/go.mod h1:K+0FwNePd/F0hDHa0sRNaHuPXyHvjUqDQyi8arucvqY=
 github.com/grafana/memberlist v0.3.1-0.20260921102813-8c522db348af h1:lrJdCKFFudfYdIQaOoYunORS8LGplY4QgK1iF9uj9b4=
 github.com/grafana/memberlist v0.3.1-0.20260921102813-8c522db348af/go.mod h1:hBsKPfoN6LPaWuxns4g43DDXMoktHb1q9R7aR+C7mPg=
 github.com/grafana/otel-profiling-go v0.7.0 h1:Q6CBLSgAnYmNQNNrj4ipG0S/K/K8iazA9E4kYRzZf0I=

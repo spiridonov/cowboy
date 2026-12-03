@@ -5,12 +5,14 @@ go 1.27.4
 require (
 	github.com/RoaringBitmap/roaring/v2 v2.30.0
 	github.com/cespare/xxhash/v2 v2.3.0
+	github.com/evrblk/fenestra v0.0.0-20260724141201-56c281e924fc
 	github.com/evrblk/monstera v0.0.0-20261202171437-5c9d288aea27
 	github.com/evrblk/yellowstone-common v0.0.0-20260924200624-0aa6f4575caa
-	github.com/grafana/loki/v3 v3.0.0-00010101000000-000000000000
+	github.com/grafana/loki/v3 v3.0.0-20261124204938-811fabe9ce16
 	github.com/klauspost/compress v1.20.4
 	github.com/planetscale/vtprotobuf v0.6.1-0.20260702190614-8ae5a48058df
 	github.com/prometheus/client_golang v1.25.0
+	github.com/prometheus/prometheus v0.316.0
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.12.1
 	google.golang.org/protobuf v1.36.12
@@ -37,7 +39,6 @@ require (
 	github.com/dgraph-io/ristretto/v2 v2.4.2 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/edsrzf/mmap-go v1.2.1-0.20241212181136-fad1cd13edbd // indirect
-	github.com/evrblk/fenestra v0.0.0-20260724141201-56c281e924fc // indirect
 	github.com/facette/natsort v0.0.0-20181210072756-2cd4dd1e2dcb // indirect
 	github.com/fatih/color v1.19.0 // indirect
 	github.com/felixge/httpsnoop v1.1.0 // indirect
@@ -112,7 +113,6 @@ require (
 	github.com/prometheus/exporter-toolkit v0.20.0 // indirect
 	github.com/prometheus/otlptranslator v1.0.0 // indirect
 	github.com/prometheus/procfs v0.23.0 // indirect
-	github.com/prometheus/prometheus v0.316.0 // indirect
 	github.com/redis/go-redis/v9 v9.23.0 // indirect
 	github.com/sean-/seed v0.0.0-20170313163322-e2103e2c3529 // indirect
 	github.com/sercand/kuberesolver/v6 v6.0.1 // indirect
@@ -182,11 +182,9 @@ tool (
 	github.com/evrblk/yellowstone-common/codegen/genmarshal
 )
 
-// Loki is imported from a local checkout next to this repository (DESIGN.md, 3.2). The replace
-// directives below are the ones Loki's own go.mod needs: replaces of a dependency are not inherited.
-replace github.com/grafana/loki/v3 => ../loki
-
-replace github.com/grafana/loki/pkg/push => ../loki/pkg/push
+// Loki is imported at the version required above, a commit of its main branch (DESIGN.md, 3.2). The replace directives below are the ones
+// that Loki's own go.mod has at that commit, except its replace of pkg/push by the directory next to it: replaces of a dependency are not
+// inherited, so a module that imports Loki repeats them, and checks them again when it moves to another Loki.
 
 replace github.com/Azure/azure-sdk-for-go => github.com/Azure/azure-sdk-for-go v68.0.0+incompatible
 
