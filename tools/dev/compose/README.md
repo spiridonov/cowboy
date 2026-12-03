@@ -11,12 +11,12 @@ A real Cowboy cluster on one machine, as separate processes that talk over gRPC 
 
 ## Run
 
-You need Docker with Compose, Go, and the Loki checkout the module imports (`../loki`, DESIGN.md 3.2). The binaries are built on the
-host, because the module imports that checkout, which an image build could not see.
+You need Docker with Compose, and nothing else. The image builds `cowboy` and the Monstera admin CLI from the sources, inside Docker, for the
+engine's own architecture. The first build downloads the dependencies (the module imports Loki, with a large tree of them) and takes a
+minute or so; they stay in a BuildKit cache, so a later build compiles only what changed, in seconds.
 
 ```bash
 cd tools/dev/compose
-./build.sh                  # bin/cowboy and bin/monstera, for the architecture of the Docker engine
 docker compose up -d --build
 ./smoke.sh                  # push, read back live, read back from chunks, wait for the collector
 ```
@@ -36,9 +36,9 @@ stopped (`docker compose stop node-2`).
 
 The load generator is the one the Loki project uses for its own write and read tests: [k6](https://k6.io) with the
 [xk6-loki](https://github.com/grafana/xk6-loki) extension, which generates log lines in seven formats (Apache, syslog, JSON, logfmt)
-with `flog`, under label sets of a configurable cardinality, and pushes them to `/loki/api/v1/push`. It is not in the Loki checkout, so
-`build-k6.sh` builds it (with `xk6`, pinned versions, about a minute): `bin/k6` for this machine, and `bin/k6-linux` for the Docker engine,
-which the `k6` service of `compose.yaml` runs. It runs on the host, or inside the compose network:
+with `flog`, under label sets of a configurable cardinality, and pushes them to `/loki/api/v1/push`. It is not part of Loki's repository, so it
+is built with `xk6` at pinned versions. It runs inside the compose network, from the `k6` service (its image is built from the Dockerfile, so
+this too needs only Docker), or on the host, with a `bin/k6` that `build-k6.sh` builds (it needs Go; about a minute):
 
 ```bash
 ./load.sh                                          # 40 push requests a second for a minute; no queries
@@ -46,8 +46,8 @@ VUS=64 RATE=200 APPS=1 PODS=1 DURATION=5m ./load.sh
 IN_NETWORK=1 VUS=800 RATE=1600 INSTANCES=64 ./load.sh   # the same, with k6 as a container on the cluster's network
 ```
 
-In the network, `load.sh` runs `docker compose --profile load run --rm k6`: the service is not started by `up`, it starts the cluster if it is
-not up, waits for the gateway, takes the same settings from the environment and passes any other argument to k6, and its exit code is
+In the network, `load.sh` runs `docker compose --profile load run --rm --build k6`: the service is not started by `up`, it starts the cluster if
+it is not up, waits for the gateway, takes the same settings from the environment and passes any other argument to k6, and its exit code is
 k6's. The host's port forward is not in the way of the pushes then, which it is for a run on the host (below).
 
 `load.js` pushes at a fixed `RATE` (an open model: requests start whether or not the last ones were answered, so a slow gateway shows

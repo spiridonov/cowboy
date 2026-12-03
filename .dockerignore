@@ -1,0 +1,10 @@
+# The build context of tools/dev/compose/Dockerfile is the root of the repository: the Go sources and the two scripts the image holds, and
+# nothing else (not .git, not the data directories, not the binaries a build left, not the tests).
+*
+!go.mod
+!go.sum
+!cmd/**/*.go
+!pkg/**/*.go
+!tools/dev/compose/cluster-config.sh
+!tools/dev/compose/bootstrap.sh
+**/*_test.go

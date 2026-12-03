@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the k6 load test (load.js) against the compose cluster. Builds bin/k6 first when it is not there. The settings are
+# Runs the k6 load test (load.js) against the compose cluster. On the host it builds bin/k6 first when it is not there. The settings are
 # environment variables, listed at the top of load.js; any other argument goes to `k6 run`.
 #
 #   ./load.sh                              40 push requests a second for a minute (from 16 VUs); no queries
@@ -7,13 +7,13 @@
 #   IN_NETWORK=1 VUS=800 RATE=1600 INSTANCES=64 ./load.sh   the same, with k6 inside the compose network (the k6 service of compose.yaml)
 #
 # On the host, the pushes go through Docker Desktop's port forward, which carries about 90 MB/s. Past that, and for what the cluster
-# itself takes, run k6 in the network: IN_NETWORK=1 starts the cluster if it is not up and runs bin/k6-linux in a container on it.
+# itself takes, run k6 in the network: IN_NETWORK=1 starts the cluster if it is not up and runs the k6 service (built from the Dockerfile,
+# so nothing is needed but Docker) as a container on it.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 if [ -n "${IN_NETWORK-}" ]; then
-  [ -x bin/k6-linux ] || ./build-k6.sh
-  exec docker compose --profile load run --rm k6 "$@"
+  exec docker compose --profile load run --rm --build k6 "$@"
 fi
 
 [ -x bin/k6 ] || ./build-k6.sh
