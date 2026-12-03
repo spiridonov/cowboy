@@ -1,0 +1,209 @@
+# A real Cowboy cluster on one machine: three Monstera nodes, each in a zone of its own and a process of its own, the cores replicated
+# over Raft on all three, and the HTTP gateway in front. Run ./build.sh first (README.md).
+#
+#   INGESTER_SHARDS, STAGING_SHARDS, INDEXER_SHARDS, IDSERVICE_SHARDS  shard counts (powers of two), read when the cluster config is first made
+#   MAX_STREAMS_PER_TENANT, TENANT_STREAM_LIMITS, PARTITION_STREAMS  the active-stream limits (DESIGN.md 5.3): the limit of a tenant without
+#                                                      one of its own, tenant=limit pairs separated by commas, and the active streams one IdService
+#                                                      partition is for. The same on every node and the gateway, which they are
+#   FLUSH_MAX_AGE                                      how long a stream's run lasts; the same on the nodes and the gateway
+#   LOCAL_RETAIN                                       how long a node serves flushed lines from its disk before the chunks answer
+name: cowboy
+
+x-image: &image
+  image: cowboy:dev
+  build:
+    context: .
+
+services:
+  # makes the cluster config once, into the config volume
+  config:
+    <<: *image
+    entrypoint: ["/bin/sh", "/usr/local/bin/cluster-config.sh"]
+    environment:
+      INGESTER_SHARDS: ${INGESTER_SHARDS:-4}
+      STAGING_SHARDS: ${STAGING_SHARDS:-2}
+      INDEXER_SHARDS: ${INDEXER_SHARDS:-2}
+      IDSERVICE_SHARDS: ${IDSERVICE_SHARDS:-2}
+    volumes:
+      - config:/config
+    restart: "no"
+
+  node-1:
+    <<: *image
+    hostname: node-1
+    command:
+      - run
+      - node
+      - --data-dir=/data
+      - --object-dir=/objects
+      - --monstera-listen-addr=:9000
+      - --prometheus-listen-addr=:2112
+      - --monstera-nodes=node-1:9000,node-2:9000,node-3:9000
+      - --zone=zone-a
+      - --ingester-shards=${INGESTER_SHARDS:-4}
+      - --indexer-shards=${INDEXER_SHARDS:-2}
+      - --max-streams-per-tenant=${MAX_STREAMS_PER_TENANT:-0}
+      - --tenant-stream-limit=${TENANT_STREAM_LIMITS:-}
+      - --partition-streams=${PARTITION_STREAMS:-100000}
+      - --flush-max-age=${FLUSH_MAX_AGE:-10s}
+      - --local-retain=${LOCAL_RETAIN:-10s}
+    depends_on: &after-config
+      config:
+        condition: service_completed_successfully
+    volumes:
+      - node-1-data:/data
+      - objects:/objects
+    ports:
+      - "2121:2112" # Prometheus metrics
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  node-2:
+    <<: *image
+    hostname: node-2
+    command:
+      - run
+      - node
+      - --data-dir=/data
+      - --object-dir=/objects
+      - --monstera-listen-addr=:9000
+      - --prometheus-listen-addr=:2112
+      - --monstera-nodes=node-1:9000,node-2:9000,node-3:9000
+      - --zone=zone-b
+      - --ingester-shards=${INGESTER_SHARDS:-4}
+      - --indexer-shards=${INDEXER_SHARDS:-2}
+      - --max-streams-per-tenant=${MAX_STREAMS_PER_TENANT:-0}
+      - --tenant-stream-limit=${TENANT_STREAM_LIMITS:-}
+      - --partition-streams=${PARTITION_STREAMS:-100000}
+      - --flush-max-age=${FLUSH_MAX_AGE:-10s}
+      - --local-retain=${LOCAL_RETAIN:-10s}
+    depends_on: *after-config
+    volumes:
+      - node-2-data:/data
+      - objects:/objects
+    ports:
+      - "2122:2112"
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  node-3:
+    <<: *image
+    hostname: node-3
+    command:
+      - run
+      - node
+      - --data-dir=/data
+      - --object-dir=/objects
+      - --monstera-listen-addr=:9000
+      - --prometheus-listen-addr=:2112
+      - --monstera-nodes=node-1:9000,node-2:9000,node-3:9000
+      - --zone=zone-c
+      - --ingester-shards=${INGESTER_SHARDS:-4}
+      - --indexer-shards=${INDEXER_SHARDS:-2}
+      - --max-streams-per-tenant=${MAX_STREAMS_PER_TENANT:-0}
+      - --tenant-stream-limit=${TENANT_STREAM_LIMITS:-}
+      - --partition-streams=${PARTITION_STREAMS:-100000}
+      - --flush-max-age=${FLUSH_MAX_AGE:-10s}
+      - --local-retain=${LOCAL_RETAIN:-10s}
+    depends_on: *after-config
+    volumes:
+      - node-3-data:/data
+      - objects:/objects
+    ports:
+      - "2123:2112"
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  # provisions the nodes once they listen; a node that is already provisioned is left as it is
+  bootstrap:
+    <<: *image
+    entrypoint: ["/bin/sh", "/usr/local/bin/bootstrap.sh"]
+    depends_on:
+      config:
+        condition: service_completed_successfully
+      node-1:
+        condition: service_started
+      node-2:
+        condition: service_started
+      node-3:
+        condition: service_started
+    volumes:
+      - config:/config:ro
+    restart: "no"
+
+  gateway:
+    <<: *image
+    hostname: gateway
+    command:
+      - run
+      - gateway
+      - --object-dir=/objects
+      - --http-listen-addr=:3100
+      - --prometheus-listen-addr=:2112
+      - --monstera-nodes=node-1:9000,node-2:9000,node-3:9000
+      - --zone=zone-a
+      - --ingester-shards=${INGESTER_SHARDS:-4}
+      - --indexer-shards=${INDEXER_SHARDS:-2}
+      - --max-streams-per-tenant=${MAX_STREAMS_PER_TENANT:-0}
+      - --tenant-stream-limit=${TENANT_STREAM_LIMITS:-}
+      - --partition-streams=${PARTITION_STREAMS:-100000}
+      - --flush-max-age=${FLUSH_MAX_AGE:-10s}
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    volumes:
+      - objects:/objects
+    ports:
+      - "3100:3100" # the Loki HTTP API
+      - "2120:2112"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3100/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  # The load generator (README.md, "Load test"): k6 with the xk6-loki extension, inside the compose network, so that the pushes do not go through
+  # Docker Desktop's port forward from the host, which carries about 90 MB/s. It is not started by `up`; run it with
+  #   IN_NETWORK=1 ./load.sh              or      docker compose --profile load run --rm k6
+  # bin/k6-linux is made by build-k6.sh. The settings are the environment variables of load.js, the same as on the host (URL is the gateway's
+  # address in the network, whatever URL is in your shell). An empty one is the default of load.js. Arguments after the service name go to k6.
+  k6:
+    profiles: ["load"]
+    image: alpine:3.22
+    entrypoint: ["/usr/local/bin/k6", "run", "/load.js"]
+    environment:
+      URL: http://gateway:3100
+      TENANT: ${TENANT:-}
+      VUS: ${VUS:-}
+      RATE: ${RATE:-}
+      DURATION: ${DURATION:-}
+      STREAMS: ${STREAMS:-}
+      MIN_KB: ${MIN_KB:-}
+      MAX_KB: ${MAX_KB:-}
+      APPS: ${APPS:-}
+      NAMESPACES: ${NAMESPACES:-}
+      PODS: ${PODS:-}
+      INSTANCES: ${INSTANCES:-}
+      READ_RATE: ${READ_RATE:-}
+      RANGE: ${RANGE:-}
+      LIMIT: ${LIMIT:-}
+    volumes:
+      - type: bind
+        source: ./bin/k6-linux
+        target: /usr/local/bin/k6
+        read_only: true
+        bind:
+          create_host_path: false # a missing binary is an error, not an empty directory in its place
+      - ./load.js:/load.js:ro
+    depends_on:
+      gateway:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  config:
+  objects: # the object store, which the gateway and every node share
+  node-1-data:
+  node-2-data:
+  node-3-data:

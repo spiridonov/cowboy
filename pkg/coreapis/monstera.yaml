@@ -1,0 +1,117 @@
+go_code:
+  output_package: github.com/spiridonov/cowboy/pkg/coreapis
+  core_types_package: github.com/spiridonov/cowboy/pkg/corepb
+cores:
+  # sharded by tenant partition: LookupStreams, GetStreams and ResolveStreams are routed by the hash of (tenant, partition) (sharding.ByPartition)
+  - name: CowboyIdService
+    read_methods:
+      - name: LookupStreams
+        method_number: 1
+        sharded: true
+        allow_read_from_followers: true
+      # leader only: the caller got the ID from a stream that was just created, and a lagging follower
+      # would say it does not exist
+      - name: GetStreams
+        method_number: 2
+        sharded: true
+    update_methods:
+      - name: ResolveStreams
+        method_number: 1
+        sharded: true
+      # TouchStreams and EvictStreams name their shard: a Distributor groups its reports by the physical shard that holds the partition of
+      # each stream, and the collector walks every shard (DESIGN.md 5.3)
+      - name: TouchStreams
+        method_number: 2
+        sharded: false
+      - name: EvictStreams
+        method_number: 3
+        sharded: false
+  # sharded by the hash of the route of the object path (the second element of staging/<route>/<n>.cpb): RegisterObjects
+  # is routed by that key; the other methods name their shard, because the workers fan out over the shards and group their
+  # marks by the shard of each path
+  - name: CowboyStagingService
+    read_methods:
+      - name: ListPending
+        method_number: 1
+        sharded: false
+      - name: ListDeletableObjects
+        method_number: 2
+        sharded: false
+    update_methods:
+      - name: RegisterObjects
+        method_number: 1
+        sharded: true
+      - name: ReportSlices
+        method_number: 2
+        sharded: false
+      - name: DropObjects
+        method_number: 3
+        sharded: false
+  - name: CowboyIngester
+    read_methods:
+      - name: ListSlices
+        method_number: 1
+        sharded: false
+      - name: GetProgress
+        method_number: 4
+        sharded: false
+      - name: ListReports
+        method_number: 5
+        sharded: false
+      # reads the replica-local store of the worker next to the core, so any replica may answer
+      - name: QueryRecent
+        method_number: 6
+        sharded: false
+        allow_read_from_followers: true
+      # leader only, like IdService GetStreams: the caller acts on the number (it skips runs that are flushed), and a follower
+      # that is behind would give a smaller one
+      - name: GetStreamProgress
+        method_number: 12
+        sharded: false
+    update_methods:
+      - name: AdoptSlices
+        method_number: 1
+        sharded: false
+      - name: RunGC
+        method_number: 7
+        sharded: false
+      - name: AckReports
+        method_number: 8
+        sharded: false
+      - name: FinalizeThrough
+        method_number: 9
+        sharded: false
+      - name: Tick
+        method_number: 10
+        sharded: false
+      - name: AdvanceStreams
+        method_number: 11
+        sharded: false
+  - name: CowboyIndexer
+    read_methods:
+      - name: KnownStreams
+        method_number: 1
+        sharded: true
+      - name: SelectChunks
+        method_number: 2
+        sharded: true
+    update_methods:
+      - name: AddStreams
+        method_number: 1
+        sharded: true
+      - name: AddChunks
+        method_number: 2
+        sharded: true
+stubs:
+  - name: IdService
+    cores:
+      - CowboyIdService
+  - name: StagingService
+    cores:
+      - CowboyStagingService
+  - name: Ingester
+    cores:
+      - CowboyIngester
+  - name: Indexer
+    cores:
+      - CowboyIndexer

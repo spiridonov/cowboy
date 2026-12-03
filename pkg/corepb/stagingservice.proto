@@ -1,0 +1,155 @@
+syntax = "proto3";
+
+option go_package = "github.com/spiridonov/cowboy/pkg/corepb";
+package com.spiridonov.cowboy.corepb;
+
+// StagingService: the index of live staging objects and, per object, which key ranges hold data, which an Ingester shard has
+// adopted and which it has flushed. It does not know how many Ingester shards there are or which are alive: an object is
+// deletable when the flushed ranges cover every range that holds data, and a shard lists the objects that have data in its range
+// that nobody has adopted. It is sharded by the hash of the route of the object path (sharding.ByObject, sharding.RouteOf, the
+// second element of staging/<route>/<n>.cpb): RegisterObjects is routed by it, and every other method names its shard. See
+// DESIGN.md, 5.4.
+
+// ---------------------------------------------------------------- requests and responses
+
+// BucketRange locates the frame of one key bucket (a prefix of the shard key, as long as the object's bits) in a staging
+// object. Empty buckets are left out.
+message BucketRange {
+  uint32 bucket = 1;
+  int64 offset = 2;
+  int64 length = 3;
+}
+
+// ObjectRegistration is one staging object that a Distributor has PUT: where it is, how big, the bits of its key buckets and
+// the offset and length of each non-empty bucket.
+message ObjectRegistration {
+  string path = 1;
+  int64 size = 2;
+  // Sorted by bucket, strictly increasing offsets, no gaps between consecutive
+  // non-empty buckets (the object is laid out by bucket).
+  repeated BucketRange buckets = 3;
+  // How many bits of the shard key a bucket is: 6 to 16. The buckets are numbers of this many bits.
+  uint32 bits = 4;
+}
+
+// RegisterObjectsRequest registers a batch of staging objects, applied atomically: all of them or none. All the paths of a
+// batch have the same route (sharding.RouteOf), so they are on one StagingService shard, and the request is routed by the key
+// of the first.
+message RegisterObjectsRequest {
+  repeated ObjectRegistration objects = 1;
+}
+
+message RegisterObjectsResponse {
+  // One for each object of the request, in order: true if the path was registered already (live, or complete and not dropped yet).
+  repeated bool duplicate = 1;
+}
+
+// StagedSlice is the part of a staging object that a shard range covers.
+message StagedSlice {
+  reserved 1;
+  string path = 2;
+  int64 offset = 3;
+  int64 length = 4;
+  // The bounds of the buckets the slice covers, as shard keys. They contain the part of the requested range that has data and
+  // are wider than it when the object's buckets are coarser than the range.
+  uint32 key_lo = 5;
+  uint32 key_hi = 6;
+  int64 registered_at = 7;
+}
+
+// ListPending returns the slices of the objects that have data in a key range that is not adopted yet, one slice per object.
+// The range need not be aligned. It reads the pending rows of the blocks of the key space that meet the range, in order of
+// (block, path), at most limit of them (zero means 100); an object with nothing to adopt in the range is skipped.
+message ListPendingRequest {
+  uint32 key_lo = 1;
+  uint32 key_hi = 2;
+  // Where the last page ended: the `next` of the response. Empty for the first page.
+  bytes after = 3;
+  int32 limit = 4;
+}
+
+message ListPendingResponse {
+  repeated StagedSlice slices = 1;
+  // Where the next page starts. Empty when there is none.
+  bytes next = 2;
+}
+
+// SliceMark says that a shard is done with its part of an object: the key range from key_lo to key_hi. A shard sends the range of
+// the slice it adopted, narrowed to its own range, so a mark never claims more than the shard holds.
+message SliceMark {
+  string path = 1;
+  uint32 key_lo = 2;
+  uint32 key_hi = 3;
+}
+
+// ReportSlices is how shards report, in batches. Marks are idempotent and may repeat or arrive in any order; a mark for an
+// object that is not registered (collected already) is ignored. Every path must belong to the shard that is called.
+message ReportSlicesRequest {
+  // The shard has flushed the slice: its data is in chunks the Indexer knows. A flushed range is adopted too.
+  repeated SliceMark flushed = 1;
+  // The shard has adopted the slice: it holds the pointer, and nobody has to list the object for this range again.
+  repeated SliceMark adopted = 2;
+}
+
+message ReportSlicesResponse {
+  // How many objects became deletable by this call.
+  int32 completed = 1;
+}
+
+// ListDeletableObjects returns the objects that are completely flushed, in order of path, after a path: the collector deletes
+// each from the object store and then drops it.
+message ListDeletableObjectsRequest {
+  string after = 1;
+  int32 limit = 2;
+}
+
+message ListDeletableObjectsResponse {
+  repeated string paths = 1;
+}
+
+// DropObjects forgets deletable objects, after their staging objects are deleted. A path that is not deletable (unknown, or not
+// complete) is left alone.
+message DropObjectsRequest {
+  repeated string paths = 1;
+}
+
+message DropObjectsResponse {
+  int32 dropped = 1;
+}
+
+// ---------------------------------------------------------------- table rows
+
+// StagedObject is written once, at registration, and read by ListPending. It carries the key-bucket index, the bulk of the
+// state; the index is dropped (buckets empty) once every needed key is adopted.
+message StagedObject {
+  reserved 1;
+  string path = 2;
+  int64 size = 3;
+  int64 registered_at = 4;
+  repeated BucketRange buckets = 5;
+  uint32 bits = 6;
+}
+
+// KeySpan is a run of shard keys, both ends included. Lists of spans are sorted, do not overlap and are not adjacent.
+message KeySpan {
+  uint32 lo = 1;
+  uint32 hi = 2;
+}
+
+// ObjectMarks is the small, mutable part of an object: which keys hold data, which of them shards reported adopted and which
+// flushed. Kept apart from StagedObject so that a mark does not rewrite the index. The object is deletable when flushed covers
+// needed; flushed is always within adopted.
+message ObjectMarks {
+  string path = 1;
+  repeated KeySpan needed = 2;
+  repeated KeySpan flushed = 3;
+  repeated KeySpan adopted = 4;
+}
+
+// DeletableObject is an object whose keys are all flushed. The record stays until the collector has deleted the staging object
+// and dropped it.
+message DeletableObject {
+  reserved 1;
+  string path = 2;
+  int64 completed_at = 3;
+}

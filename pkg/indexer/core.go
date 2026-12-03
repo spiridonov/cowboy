@@ -1,0 +1,444 @@
+// Package indexer is the Indexer application core. Its unit of work is a (tenant,
+// window, bucket). A unit knows streams by their IdService ID, gives each a dense
+// ordinal that only the unit uses (roaring postings need it), keeps label postings as
+// roaring bitmaps, and lists the chunks of its streams: a chunk holds the lines of one
+// stream and is one object in the object store, whose key is derived from the chunk's
+// identity (tenant, stream ID, from, through, checksum), so a chunk reference carries no
+// path. Everything the core takes in or returns refers to streams by ID; the ordinals
+// never leave it. The core allocates and validates no identities: the IdService
+// guarantees that one ID is one stream.
+//
+// The core is persistent: its state lives in the rows of a Badger store, in tables of
+// honey, under a replica-unique prefix. It follows Monstera's rules: it is deterministic
+// (no clocks, no randomness, ordered scans only), has no side effects, and reports domain
+// errors in the response.
+package indexer
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"strconv"
+
+	"github.com/evrblk/monstera"
+	"github.com/evrblk/monstera/cluster"
+	mrpc "github.com/evrblk/monstera/rpc"
+	"github.com/evrblk/monstera/store"
+	"github.com/evrblk/monstera/utils"
+	"github.com/evrblk/yellowstone-common/honey"
+
+	"github.com/spiridonov/cowboy/pkg/coreapis"
+	"github.com/spiridonov/cowboy/pkg/corepb"
+	"github.com/spiridonov/cowboy/pkg/ids"
+)
+
+// Core implements the per-shard Indexer state machine on top of a Badger store. It owns
+// the units, their streams with the ordinals, ID index and label postings, and the
+// chunks registered in them.
+type Core struct {
+	badgerStore *store.BadgerStore
+
+	replicaPrefix   []byte
+	shardLowerBound cluster.ShardKey
+	shardUpperBound cluster.ShardKey
+
+	units   *unitsTable
+	streams *streamsTable
+	chunks  *chunksTable
+}
+
+var _ coreapis.CowboyIndexerCoreApi = &Core{}
+
+// NewCore constructs a Core bound to a single shard of the Indexer keyspace.
+// replicaPrefix is a replica-unique prefix (a node-local prefix assigned by
+// honey.ReplicaPrefixRegistry) nested under every table id; the lower/upper bounds
+// delimit the shard's key range: they decide which requests the core accepts and drive
+// the bounds-filtered portable Restore.
+func NewCore(badgerStore *store.BadgerStore, replicaPrefix []byte, shardLowerBound cluster.ShardKey, shardUpperBound cluster.ShardKey) *Core {
+	units := newUnitsTable(replicaPrefix)
+	streams := newStreamsTable(replicaPrefix, units)
+	return &Core{
+		badgerStore: badgerStore,
+
+		replicaPrefix:   replicaPrefix,
+		shardLowerBound: shardLowerBound,
+		shardUpperBound: shardUpperBound,
+
+		units:   units,
+		streams: streams,
+		chunks:  newChunksTable(replicaPrefix, units, streams),
+	}
+}
+
+// Close releases any Core-owned resources. The underlying Badger store is shared across
+// cores and is not closed here.
+func (c *Core) Close() {
+
+}
+
+// snapshotSections lists the primary tables of the core. The order matters: the streams
+// of a unit are kept by a restore only if the unit itself was restored (and is owned),
+// and its chunks only if the streams they belong to were restored too, so the units come
+// first and the streams second. The names are part of the snapshot stream compatibility
+// contract.
+func (c *Core) snapshotSections() []honey.Section {
+	return []honey.Section{
+		{Name: "Units", Table: c.units},
+		{Name: "Streams", Table: c.streams},
+		{Name: "Chunks", Table: c.chunks},
+	}
+}
+
+// Snapshot returns a consistent, portable snapshot of this core's primary entities (a
+// pinned view; Write streams from it concurrently with subsequent updates). Postings and
+// indexes are not part of it.
+func (c *Core) Snapshot() monstera.ApplicationCoreSnapshot {
+	return honey.NewSnapshot(c.badgerStore, "CowboyIndexer", c.snapshotSections())
+}
+
+// Restore replaces this core's state with the union of the entities from the given
+// streams that belong to this core's shard bounds, inserting them through the tables' own
+// write paths (which rebuild the ID index, the postings and all other derived rows
+// under this core's prefix). A unit is owned iff its shard key is within the bounds.
+func (c *Core) Restore(readers ...io.ReadCloser) error {
+	return honey.RestoreSnapshot(c.badgerStore, c.snapshotSections(),
+		honey.ShardRange{Lower: c.shardLowerBound, Upper: c.shardUpperBound}, readers...)
+}
+
+// checkUnit validates the unit of a request: it must be present and its shard key must
+// belong to this shard. It returns the application error to respond with, if any.
+func (c *Core) checkUnit(unit *corepb.UnitRef) *mrpc.Error {
+	if unit == nil {
+		return mrpc.NewError(mrpc.InvalidRequest, "unit is required")
+	}
+	if key := cluster.ShardKey(unit.Key); key < c.shardLowerBound || key > c.shardUpperBound {
+		return mrpc.NewErrorWithContext(mrpc.InvalidRequest, "unit key is outside this shard",
+			map[string]string{"reason": "range_mismatch"})
+	}
+	return nil
+}
+
+// AddStreams makes the unit know streams, creating the unit on first use. It is
+// idempotent: a stream whose ID the unit already has is left as it is, with its ordinal,
+// labels and postings, whatever labels the request carries for it (one ID is one stream
+// by the IdService's contract, so this is not a collision). Streams the unit lacks get
+// the next ordinals, which are dense, start at 1 in a unit, and follow the request order;
+// an ID that is repeated in the request counts once, at its first place. The response
+// says how many streams were new. The whole request is validated before anything is
+// written, so a failed request leaves no partial state: InvalidRequest if the labels of
+// any stream do not parse.
+func (c *Core) AddStreams(req *coreapis.AddStreamsRequest, log *slog.Logger) (*coreapis.AddStreamsResponse, error) {
+	p := req.Payload
+	if appErr := c.checkUnit(p.GetUnit()); appErr != nil {
+		return &coreapis.AddStreamsResponse{ApplicationError: appErr}, nil
+	}
+
+	// Parse everything first, so a bad stream leaves no partial state.
+	parsed := make([][]ids.Label, len(p.Streams))
+	for i, s := range p.Streams {
+		labels, err := ids.ParseCanonical(s.GetLabels())
+		if err != nil {
+			return &coreapis.AddStreamsResponse{
+				ApplicationError: mrpc.NewError(mrpc.InvalidRequest, fmt.Sprintf("stream %d: %v", i, err)),
+			}, nil
+		}
+		parsed[i] = labels
+	}
+
+	txn := c.badgerStore.Update()
+	defer txn.Discard()
+
+	unit := unitID(p.Unit)
+	meta, err := c.units.Get(txn, unit)
+	created := false
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+		meta = &corepb.UnitMeta{NextOrdinal: 1, Key: p.Unit.Key}
+		created = true
+	}
+
+	// Pick the streams the unit does not have and give them ordinals. Nothing is written
+	// in this loop.
+	seen := make(map[uint64]struct{}, len(p.Streams))
+	var fresh []*newStream
+	next := meta.NextOrdinal
+	for i, s := range p.Streams {
+		id := s.GetId()
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		if !created {
+			ordinal, err := c.streams.LookupID(txn, unit, id)
+			if err != nil {
+				return nil, err
+			}
+			if ordinal != 0 {
+				continue
+			}
+		}
+		fresh = append(fresh, &newStream{ordinal: next, id: id, labels: s.GetLabels(), parsed: parsed[i]})
+		next++
+	}
+
+	if created || len(fresh) > 0 {
+		meta.NextOrdinal = next
+		if err := c.units.Set(txn, unit, meta); err != nil {
+			return nil, err
+		}
+	}
+	if len(fresh) > 0 {
+		if err := c.streams.Add(txn, unit, fresh); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := txn.Commit(); err != nil {
+		return nil, err
+	}
+
+	return &coreapis.AddStreamsResponse{
+		Payload: &corepb.AddStreamsResponse{Added: int32(len(fresh))},
+	}, nil
+}
+
+// KnownStreams says, for each ID in the request and in its order, whether the unit has
+// the stream. An unknown unit has no streams.
+func (c *Core) KnownStreams(req *coreapis.KnownStreamsRequest, log *slog.Logger) (*coreapis.KnownStreamsResponse, error) {
+	p := req.Payload
+	if appErr := c.checkUnit(p.GetUnit()); appErr != nil {
+		return &coreapis.KnownStreamsResponse{ApplicationError: appErr}, nil
+	}
+
+	txn := c.badgerStore.View()
+	defer txn.Discard()
+
+	known := make([]bool, len(p.Ids))
+	unit := unitID(p.Unit)
+	if _, err := c.units.Get(txn, unit); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return &coreapis.KnownStreamsResponse{Payload: &corepb.KnownStreamsResponse{Known: known}}, nil
+		}
+		return nil, err
+	}
+	for i, id := range p.Ids {
+		ordinal, err := c.streams.LookupID(txn, unit, id)
+		if err != nil {
+			return nil, err
+		}
+		known[i] = ordinal != 0
+	}
+
+	return &coreapis.KnownStreamsResponse{
+		Payload: &corepb.KnownStreamsResponse{Known: known},
+	}, nil
+}
+
+// defaultSelectLimit is the number of chunks a SelectChunks page holds when the request
+// does not say.
+const defaultSelectLimit = 10000
+
+// unknownStream is the application error for a chunk of a stream the unit does not have
+// (or for a unit that does not exist). id is the first unknown ID; it is left out of the
+// context if the request lists no streams.
+func unknownStream(id uint64, named bool) *mrpc.Error {
+	context := map[string]string{"reason": "unknown_stream"}
+	if named {
+		context["id"] = strconv.FormatUint(id, 10)
+	}
+	return mrpc.NewErrorWithContext(mrpc.InvalidRequest, "chunk references a stream the unit does not know", context)
+}
+
+// AddChunks registers chunks of streams of the unit. A chunk is identified by its stream,
+// its from and its checksum; a chunk the unit already has is left as it is and is not
+// counted, and the same chunk twice in one request counts once. A chunk with the same
+// stream and from but another checksum is another chunk. Every stream ID of the request
+// must be known to the unit (see AddStreams), or the request is an InvalidRequest with
+// reason unknown_stream that names the first unknown ID, and nothing is written. A unit
+// that does not exist knows no streams, so the same error answers a request for it;
+// AddChunks never creates a unit. A chunk whose through is before its from, or that has no
+// entries or no bytes, is an InvalidRequest too (the wrapper checks that already; the core
+// does not rely on it, because it must never store a row that its own restore refuses).
+// That check comes first. The response says how many chunks were new.
+func (c *Core) AddChunks(req *coreapis.AddChunksRequest, log *slog.Logger) (*coreapis.AddChunksResponse, error) {
+	p := req.Payload
+	if appErr := c.checkUnit(p.GetUnit()); appErr != nil {
+		return &coreapis.AddChunksResponse{ApplicationError: appErr}, nil
+	}
+
+	for i, s := range p.Streams {
+		for _, chunk := range s.GetChunks() {
+			if chunk == nil || chunk.From > chunk.Through || chunk.Entries <= 0 || chunk.Size <= 0 {
+				return &coreapis.AddChunksResponse{
+					ApplicationError: mrpc.NewError(mrpc.InvalidRequest, fmt.Sprintf("stream %d: bad chunk", i)),
+				}, nil
+			}
+		}
+	}
+
+	txn := c.badgerStore.Update()
+	defer txn.Discard()
+
+	unit := unitID(p.Unit)
+	if _, err := c.units.Get(txn, unit); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			var first uint64
+			if len(p.Streams) > 0 {
+				first = p.Streams[0].GetId()
+			}
+			return &coreapis.AddChunksResponse{ApplicationError: unknownStream(first, len(p.Streams) > 0)}, nil
+		}
+		return nil, err
+	}
+
+	// Translate the IDs to the unit's ordinals, which are what the stored chunks are keyed
+	// by. Nothing is written until every stream is known.
+	ordinals := make([]uint32, len(p.Streams))
+	for i, s := range p.Streams {
+		ordinal, err := c.streams.LookupID(txn, unit, s.GetId())
+		if err != nil {
+			return nil, err
+		}
+		if ordinal == 0 {
+			return &coreapis.AddChunksResponse{ApplicationError: unknownStream(s.GetId(), true)}, nil
+		}
+		ordinals[i] = ordinal
+	}
+
+	// The transaction sees its own writes, so a chunk that comes twice in the request is
+	// found the second time.
+	added := int32(0)
+	for i, s := range p.Streams {
+		for _, chunk := range s.GetChunks() {
+			exists, err := c.chunks.Has(txn, unit, ordinals[i], chunk.From, chunk.Checksum)
+			if err != nil {
+				return nil, err
+			}
+			if exists {
+				continue
+			}
+			if err := c.chunks.Add(txn, unit, ordinals[i], chunk); err != nil {
+				return nil, err
+			}
+			added++
+		}
+	}
+
+	if err := txn.Commit(); err != nil {
+		return nil, err
+	}
+
+	return &coreapis.AddChunksResponse{Payload: &corepb.AddChunksResponse{Added: added}}, nil
+}
+
+// SelectChunks returns, for every stream of the unit that matches all matchers, the chunks
+// that overlap [StartNs, EndNs] (closed on both ends: from <= EndNs and through >= StartNs),
+// ordered by (from, checksum). A stream without an overlapping chunk is left out. Streams
+// come in ascending ordinal order, the order in which the unit got to know them. Matchers
+// have Prometheus semantics. An invalid regular expression or a malformed cursor is an
+// InvalidRequest application error; an unknown unit has no chunks.
+//
+// The answer comes in pages. A page ends after the stream that brings it to Limit chunks
+// (zero means defaultSelectLimit), so a page can hold more than Limit chunks, but the
+// chunks of a stream are never split across pages. NextCursor is empty on the last page,
+// that is, when no stream after the page has an overlapping chunk; otherwise it holds the
+// ordinal of the first stream the next page starts with, as 4 big-endian bytes, and the
+// request for the next page passes it back as Cursor with the same other fields.
+func (c *Core) SelectChunks(req *coreapis.SelectChunksRequest, log *slog.Logger) (*coreapis.SelectChunksResponse, error) {
+	p := req.Payload
+	if appErr := c.checkUnit(p.GetUnit()); appErr != nil {
+		return &coreapis.SelectChunksResponse{ApplicationError: appErr}, nil
+	}
+
+	matchers, err := compileMatchers(p.Matchers)
+	if err != nil {
+		return &coreapis.SelectChunksResponse{
+			ApplicationError: mrpc.NewError(mrpc.InvalidRequest, err.Error()),
+		}, nil
+	}
+
+	var firstOrdinal uint32
+	if len(p.Cursor) > 0 {
+		if len(p.Cursor) != 4 {
+			return &coreapis.SelectChunksResponse{
+				ApplicationError: mrpc.NewError(mrpc.InvalidRequest, "malformed cursor"),
+			}, nil
+		}
+		firstOrdinal = utils.BytesToUint32(p.Cursor)
+	}
+
+	limit := int(p.Limit)
+	if limit <= 0 {
+		limit = defaultSelectLimit
+	}
+
+	txn := c.badgerStore.View()
+	defer txn.Discard()
+
+	unit := unitID(p.Unit)
+	if _, err := c.units.Get(txn, unit); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return &coreapis.SelectChunksResponse{Payload: &corepb.SelectChunksResponse{}}, nil
+		}
+		return nil, err
+	}
+
+	matched, err := newUnitIndex(c.streams.postings, txn, unit).match(matchers)
+	if err != nil {
+		return nil, err
+	}
+
+	var selected []*corepb.SelectedStream
+	var nextCursor []byte
+	count := 0
+	it := matched.Iterator()
+	it.AdvanceIfNeeded(firstOrdinal)
+	for it.HasNext() {
+		ordinal := it.Next()
+
+		var chunks []*corepb.ChunkRef
+		err := c.chunks.Each(txn, unit, ordinal, p.StartNs, p.EndNs, func(chunk *corepb.ChunkRef) (bool, error) {
+			chunks = append(chunks, chunk)
+			return true, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if len(chunks) == 0 {
+			continue
+		}
+
+		row, err := c.streams.Get(txn, unit, ordinal)
+		if err != nil {
+			return nil, fmt.Errorf("indexer: stream %d of a unit: %w", ordinal, err)
+		}
+		selected = append(selected, &corepb.SelectedStream{Id: row.Id, Labels: row.Labels, Chunks: chunks})
+		count += len(chunks)
+		if count < limit {
+			continue
+		}
+
+		// The page is full. There is a next page iff a later stream has a chunk in range;
+		// the cursor names the first such stream, so that the next page does not have to
+		// look at the ones in between again.
+		for it.HasNext() {
+			next := it.Next()
+			found, err := c.chunks.Any(txn, unit, next, p.StartNs, p.EndNs)
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				nextCursor = utils.ConcatBytes(next)
+				break
+			}
+		}
+		break
+	}
+
+	return &coreapis.SelectChunksResponse{
+		Payload: &corepb.SelectChunksResponse{Streams: selected, NextCursor: nextCursor},
+	}, nil
+}

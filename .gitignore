@@ -1,0 +1,90 @@
+# Allowlist: everything is ignored unless explicitly unignored below.
+# New file types (e.g. *.sql, other YAML) must be added here on purpose.
+*
+
+# Let git descend into directories so nested files can be unignored.
+!*/
+
+# Go
+!*.go
+!go.mod
+!go.sum
+!*.proto
+!monstera.yaml
+
+# Project files
+!.gitignore
+!README.md
+!LICENSE
+!Makefile
+!docs/**/*.md
+!notes/**/*.md
+!ARCHITECTURE.md
+!DESIGN.md
+
+# Dev tools (the generated cluster_config.json and .data stay out)
+!tools/dev/**/*.sh
+!tools/dev/**/README.md
+!tools/dev/compose/Dockerfile
+!tools/dev/compose/compose.yaml
+!tools/dev/compose/load.js
+
+# Tooling config
+!.golangci.yml
+!.golangci.yaml
+!.github/**
+
+# Agent files (shared config only; local settings and session data stay out)
+!CLAUDE.md
+!AGENTS.md
+!.claude/settings.json
+!.claude/agents/**
+!.claude/commands/**
+!.claude/skills/**
+
+# Safe examples
+!.env.example
+!*.example
+
+# Everything below overrides the allowlist above.
+
+# Build output, vendored code, and runtime data (Monstera nodes write to disk)
+/bin/
+/dist/
+/vendor/
+/data/
+.data/
+*.test
+*.out
+*.prof
+
+# Credentials and secret-bearing config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.jks
+*.kubeconfig
+kubeconfig
+credentials*.json
+service-account*.json
+*.tfstate
+*.tfstate.*
+*.tfvars
+.aws/
+.gcloud/
+.ssh/
+.netrc
+
+# Raw session logs, local agent state, editor and OS junk
+*.log
+.claude/settings.local.json
+.claude/projects/
+.claude/session-env/
+.idea/
+.vscode/
+.DS_Store

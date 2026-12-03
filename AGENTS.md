@@ -1,0 +1,53 @@
+# Cowboy Development Guide
+
+## Architecture
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for a map of the codebase: the write and read paths, the package layout, the
+core conventions (deterministic state machines, pointer-only Raft entries, fencing), the codegen pipeline and the
+testing patterns. Read it before making structural changes. The design is in [DESIGN.md](./DESIGN.md): decisions, open questions, and
+what the prototype does and does not do yet. It is the only design document. When a design decision changes, edit DESIGN.md
+in place, describing the current design only: no history, and no proposals in side notes.
+
+## Build & Test Commands
+
+```bash
+make build                    # build everything
+make generate                 # generate protobufs, vtproto, genmarshal and Monstera stubs
+go test -v --race ./...       # run all tests with Go directly
+make format                   # format code (gofmt and goimports)
+make lint                     # run go vet, staticcheck, govulncheck
+```
+
+## Code Style Guidelines
+
+- Follow standard Go formatting (gofmt/goimports)
+- Import order: standard lib, external packages (including `evrblk/*` repositories), then `spiridonov/cowboy` packages
+- Error handling: Always check errors with `if err != nil { return ... }`
+- Document all exported functions, types, and variables
+- Use table-driven tests when appropriate
+- Use `testify/require` for test assertions
+- In tests use `EqualValues` when comparing integers instead of `Equal` with a typecast
+- Cores are deterministic: no clocks (use `req.Now`), no randomness, no IO, no map iteration order in anything that
+  reaches the state or a response. Domain errors go in `ApplicationError`, internal errors are returned as `error`. The one
+  exception is the Ingester core's `QueryRecent` read, which changes nothing and answers from the replica-local store of
+  the worker next to the core (DESIGN.md 5.5).
+- The Ingester worker's flush is a function of replicated state: which runs close and what a chunk holds depend only on the
+  slices, their `adopted_at`, the core's clock (`ListSlices.Clock`) and the per-stream progress the core holds, never on
+  `time.Now()` or on what a replica happened to see when. A run starts at a stream's first unflushed record and ends `FlushMaxAge`
+  later, at the end of its 12 h window, or when the chunk it makes is `ChunkTargetBytes` (compressed, measured by the local store
+  from the lines). A timer may only schedule a look. See DESIGN.md D27, D32 and D35.
+- The Ingester worker has two parts (DESIGN.md D9), each a Monstera shard worker of the Ingester core (`ReplicaWorkers`). What every replica
+  needs, the download into the local store and the recent reads, is `RunReplica`: it runs on every replica (`IngesterReplicaWorker`,
+  `OnEveryReplica`), reads the replica's own core and must never write (Monstera refuses it). What is done once per shard, the poll, the
+  tick, the flush, the reports and the GC, is `RunLeader` (`IngesterLeaderWorker`), which runs on the replica that leads the shard and
+  stops when it stops leading. Everything `RunLeader` sends must be idempotent or conditional, and a loop must not wait for a call that
+  ignores its context for more than the stop grace.
+- Core state lives in `honey` tables on Badger, under the replica prefix. Row types are protobuf messages in
+  `pkg/corepb`; do not hand-write encoders.
+
+## Do not
+
+- Do not edit generated files (`*.pb.go`, `*_vtproto.pb.go`, `marshal_gen.go`, and `api.go`, `adapters.go`, `stubs.go`,
+  `validation.go` in `pkg/coreapis`). Change the `.proto` or `monstera.yaml` and run `make generate`.
+- Do not commit unless asked. `.gitignore` is an allowlist: a new file type (a `*.sh`, a Dockerfile, a YAML file) needs
+  an explicit `!` entry or git will not see it.

@@ -1,0 +1,141 @@
+syntax = "proto3";
+
+option go_package = "github.com/spiridonov/cowboy/pkg/corepb";
+package com.spiridonov.cowboy.corepb;
+
+// IdService: stream IDs, labels, activity and the active-stream limit. Sharded by tenant
+// partition: a tenant has P partitions, P a power of two that follows from its limit, and a stream
+// is in the partition given by the low bits of its ID. LookupStreams, ResolveStreams and
+// GetStreams each name one partition of one tenant and are routed by a hash of (tenant,
+// partition); TouchStreams and EvictStreams name a physical shard. Each partition enforces its share of
+// the tenant's limit on a counter of its own. See DESIGN.md, 5.3 and D28.
+
+// ---------------------------------------------------------------- requests and responses
+
+enum StreamStatus {
+  STREAM_STATUS_UNSPECIFIED = 0;
+  STREAM_STATUS_CREATED = 1;
+  // The stream is registered with these labels; the result carries its ID.
+  STREAM_STATUS_EXISTS = 2;
+  // The partition's share of the tenant's limit of active streams is used up.
+  STREAM_STATUS_LIMIT = 3;
+  // The hash is taken by a different label set and no free ID was found nearby.
+  STREAM_STATUS_COLLISION = 5;
+  // The label string does not parse.
+  STREAM_STATUS_INVALID = 6;
+  // A lookup found no such stream.
+  STREAM_STATUS_UNKNOWN = 7;
+}
+
+// StreamReg names a stream by its canonical labels.
+message StreamReg {
+  string labels = 1;
+}
+
+message StreamRegResult {
+  uint64 id = 1;
+  StreamStatus status = 2;
+}
+
+// LookupStreams finds streams by labels without changing anything. The result of each
+// stream is EXISTS (with its ID), UNKNOWN or INVALID.
+message LookupStreamsRequest {
+  string tenant = 1;
+  repeated StreamReg streams = 2;
+  // The partition of the tenant that every stream is in, and the number of partitions the caller
+  // assumes the tenant has (zero means one). The core refuses a request that assumes another count.
+  uint32 partition = 3;
+  uint32 partitions = 4;
+}
+
+message LookupStreamsResponse {
+  repeated StreamRegResult results = 1;
+}
+
+// ResolveStreams creates the streams that do not exist, enforcing the tenant's limit of
+// active streams, and marks the others as seen now.
+message ResolveStreamsRequest {
+  string tenant = 1;
+  repeated StreamReg streams = 2;
+  // The partition every stream is in and the partition count the caller assumes, as in LookupStreams.
+  uint32 partition = 3;
+  uint32 partitions = 4;
+}
+
+message ResolveStreamsResponse {
+  repeated StreamRegResult results = 1;
+}
+
+message StreamRef {
+  uint64 id = 1;
+}
+
+// GetStreams resolves IDs to canonical label strings. The result has one entry per
+// reference; an unknown one is empty.
+message GetStreamsRequest {
+  string tenant = 1;
+  repeated StreamRef streams = 2;
+  // The partition every stream is in and the partition count the caller assumes, as in LookupStreams.
+  uint32 partition = 3;
+  uint32 partitions = 4;
+}
+
+message GetStreamsResponse {
+  repeated string labels = 1;
+}
+
+message TouchedStream {
+  string tenant = 1;
+  uint64 id = 2;
+  // Unix nanoseconds of the last push the reporter saw.
+  int64 last_seen = 3;
+}
+
+// TouchStreams moves last_seen forward. It never moves it back and never creates. It is addressed to a
+// physical shard, and carries streams of any tenants and partitions that shard holds: the core finds
+// each row by (tenant, id). A stream the shard does not hold is answered as unknown.
+message TouchStreamsRequest {
+  repeated TouchedStream streams = 1;
+}
+
+message TouchStreamsResponse {
+  // One entry per touched stream: false if the stream is not registered (evicted, or
+  // inactive and its partition has no room), so the reporter must forget it.
+  repeated bool known = 1;
+}
+
+// EvictStreams does the two time-driven jobs of the IdService in one call. It deletes the
+// streams not seen for evict_after_nanos (the ID and the labels are forgotten), and it
+// demotes the active streams not seen for active_after_nanos: they stay stored, with their ID
+// and labels, but stop counting against the tenant's limit. A stream that is old enough to be
+// evicted is evicted, not demoted first. Each job handles at most limit streams per call. It is
+// addressed to a physical shard and works over every partition of it.
+message EvictStreamsRequest {
+  int64 evict_after_nanos = 1;
+  int32 limit = 2;
+  // Zero means no demotion: every stored stream stays active until evicted.
+  int64 active_after_nanos = 3;
+}
+
+message EvictStreamsResponse {
+  int32 evicted = 1;
+  // True if the limit stopped a scan, so there may be more.
+  bool more = 2;
+  int32 demoted = 3;
+}
+
+// ---------------------------------------------------------------- table rows
+
+// Stream is a registered stream. The tenant and the ID are in the row key.
+message Stream {
+  string labels = 1;
+  int64 created_at = 2;
+  int64 last_seen = 3;
+  // Set when the stream was not seen for the active window: it is stored (its ID and labels
+  // resolve) but does not count against the tenant's limit. A stream is active by default.
+  bool inactive = 4;
+  // The partition of the tenant the stream is counted in (zero for a tenant of one partition). It is
+  // the low bits of the ID for the partition count the tenant had when the row was made; the counters of
+  // the partition and the shard that holds the row follow it, whatever the count is now.
+  uint32 partition = 5;
+}

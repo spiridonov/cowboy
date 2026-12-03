@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+option go_package = "github.com/spiridonov/cowboy/pkg/corepb";
+package com.spiridonov.cowboy.corepb;
+
+// MatchType is a label matcher operator, with Prometheus semantics: an absent label
+// is the empty string and regular expressions are anchored.
+enum MatchType {
+  MATCH_TYPE_EQUAL = 0;
+  MATCH_TYPE_NOT_EQUAL = 1;
+  MATCH_TYPE_REGEXP = 2;
+  MATCH_TYPE_NOT_REGEXP = 3;
+}
+
+message Matcher {
+  string name = 1;
+  MatchType type = 2;
+  string value = 3;
+}
+
+// UnitRef names an Indexer unit: (tenant, window, bucket). Key is the unit's shard
+// key (sharding.ByUnit), supplied by the caller so the routing function lives in one
+// place.
+message UnitRef {
+  string tenant = 1;
+  int64 window = 2;
+  int32 bucket = 3;
+  uint32 key = 4;
+}

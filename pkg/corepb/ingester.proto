@@ -1,0 +1,252 @@
+syntax = "proto3";
+
+option go_package = "github.com/spiridonov/cowboy/pkg/corepb";
+package com.spiridonov.cowboy.corepb;
+
+import "pkg/corepb/common.proto";
+import "pkg/corepb/stagingservice.proto";
+
+// The Ingester core: the slice pointers of one shard, the adopted and flushed marks it still owes the StagingService, and
+// one progress row for each stream that has a run flushed beyond the finalized slices. It never holds log lines, labels or a
+// table of tenants: which streams are flushed is the worker's business, and the core is only told how far the slices are done
+// and how far each stream is. The one exception to "the core's state answers its reads" is the read method QueryRecent, which
+// answers from the replica-local store of the worker next to the core, not from the replicated state. See DESIGN.md, 5.5.
+
+// ---------------------------------------------------------------- requests and responses
+
+// AdoptSlices takes slices of staging objects into the core. It is idempotent by object path: a slice whose path the core has
+// already is left as it is, so overlapping pollers, a repeated poll, and an object listed by two StagingService shards adopt
+// it once. The core gives each new slice the next number, in the order of the request, and owes an `adopted` mark for it.
+message AdoptSlicesRequest {
+  reserved 1, 2;
+  repeated StagedSlice slices = 3;
+}
+
+message AdoptSlicesResponse {
+  reserved 1, 2;
+  // How many slices were new.
+  int32 adopted = 3;
+}
+
+message SliceInfo {
+  uint64 seq = 1;
+  string object_path = 2;
+  int64 offset = 3;
+  int64 length = 4;
+  uint32 key_lo = 5;
+  uint32 key_hi = 6;
+  int64 adopted_at = 7;
+}
+
+// ListSlices returns the slices after a seq that are not finalized, in ascending order of seq, and the core's clock and finalized
+// prefix as of the same read. The slices that are not finalized are all the slices above the prefix, because FinalizeThrough
+// finalizes from the front, so a worker that has the slices up to a number, and the prefix, has the whole unfinalized set once it asks
+// for the ones after that number.
+message ListSlicesRequest {
+  uint64 after_seq = 1;
+  int32 limit = 2;
+}
+
+message ListSlicesResponse {
+  repeated SliceInfo slices = 1;
+  // The replicated clock of the core (Unix nanoseconds): the largest request time any update has carried, so it never goes back.
+  // The adoption time of every slice is a value of it, and a slice adopted from now on gets a time of at least this one. Workers
+  // measure time with it and with nothing else.
+  int64 clock = 2;
+  // The finalized prefix, as of the same read: the highest number F such that no slice numbered up to F is unfinalized, or the number
+  // of the last slice adopted if every slice is finalized. Every slice up to F is flushed. It never goes back.
+  uint64 finalized = 3;
+}
+
+// Tick moves the clock of the core to the time of the request, if that is later. It changes nothing else. A worker sends it
+// regularly so that the clock moves when no slice arrives. Every other update moves the clock too.
+message TickRequest {}
+
+message TickResponse {
+  // The clock after the call.
+  int64 clock = 1;
+}
+
+// FinalizeThrough says that everything in the slices up to and including seq is flushed: the replica that calls it holds the
+// lines of those slices, has written the lines of every stream in them to chunks, and the Indexer knows the chunks. The core
+// finalizes the slices up to seq, in order, and owes the StagingService a `flushed` mark for each. It cannot tell which replica
+// holds what, so the caller must not name a slice it does not hold. Idempotent and monotone: a repeated or smaller seq finalizes
+// nothing. It also deletes the stream progress rows that the finalized slices have reached: every row whose `through` is at
+// most the finalized prefix, the number before the first slice that is not finalized (or the last number, if all are).
+message FinalizeThroughRequest {
+  uint64 seq = 1;
+}
+
+message FinalizeThroughResponse {
+  // How many slices were finalized by this call.
+  int32 finalized = 1;
+}
+
+// GetProgress returns how far the numbering of slices has gone.
+message GetProgressRequest {}
+
+message GetProgressResponse {
+  reserved 1;
+  // The number of the last slice adopted; zero if there is none.
+  uint64 last_seq = 2;
+}
+
+// ReportKind says what a mark tells the StagingService.
+enum ReportKind {
+  REPORT_KIND_UNSPECIFIED = 0;
+  // The shard adopted the slice.
+  REPORT_KIND_ADOPTED = 1;
+  // The shard flushed the slice: its data is in chunks the Indexer knows.
+  REPORT_KIND_FLUSHED = 2;
+}
+
+// A Report is a mark the shard owes the StagingService for one slice: `adopted` when the slice was adopted and `flushed`
+// when it was finalized. The core keeps it until the worker has delivered it and acknowledged, so a crash loses none.
+message Report {
+  // 2 * the slice's number for an adopted mark, and 2 * the number + 1 for a flushed one.
+  uint64 id = 1;
+  ReportKind kind = 2;
+  string path = 3;
+  // The key range of the slice, as adopted. The worker narrows it to its own range.
+  uint32 key_lo = 4;
+  uint32 key_hi = 5;
+}
+
+// ListReports returns the marks that are owed, in ascending order of id, those with an id above after_id. Zero limit means
+// 1000. A worker that cannot deliver the marks of one StagingService shard pages past them with after_id, so they do not
+// starve the delivery to the others.
+message ListReportsRequest {
+  int32 limit = 1;
+  uint64 after_id = 2;
+}
+
+message ListReportsResponse {
+  repeated Report reports = 1;
+}
+
+// AckReports clears the marks the StagingService has taken. It clears only the ids it names. Idempotent; an unknown id is
+// ignored.
+message AckReportsRequest {
+  repeated uint64 ids = 1;
+}
+
+message AckReportsResponse {}
+
+// QueryRecent reads the lines that the replica has downloaded and that match, with start_ns <= ts < end_ns. It is a read of
+// the replica-local store, not of the replicated state, so any replica may answer it, and answers with what it has: the
+// replicas are eventually consistent. The answer is paged by size: a response ends at a timestamp boundary, and next_cursor, if set, is passed
+// back as cursor to get the rest. A stream may appear in several pages, each with later entries (entries at the
+// timestamp where a page ended may appear in two pages; the caller deduplicates).
+message QueryRecentRequest {
+  string tenant = 1;
+  repeated Matcher matchers = 2;
+  int64 start_ns = 3;
+  int64 end_ns = 4;
+  // Opaque; empty for the first page.
+  bytes cursor = 5;
+  // The most bytes of lines in a page; zero means the default of 4 MiB.
+  int32 max_bytes = 6;
+}
+
+message RecentEntry {
+  int64 ts = 1;
+  string line = 2;
+}
+
+message RecentStream {
+  uint64 id = 1;
+  string labels = 2;
+  // In ascending order of ts.
+  repeated RecentEntry entries = 3;
+}
+
+message QueryRecentResponse {
+  // In ascending order of stream ID.
+  repeated RecentStream streams = 1;
+  // Empty when this was the last page.
+  bytes next_cursor = 2;
+}
+
+// RunGC purges the finalized slices older than the retain period.
+message RunGCRequest {
+  int64 retain_nanos = 1;
+}
+
+message RunGCResponse {
+  int32 purged_slices = 1;
+}
+
+// A TenantStream names a stream: its tenant and its 64-bit ID.
+message TenantStream {
+  string tenant = 1;
+  uint64 id = 2;
+}
+
+// A StreamThrough says that the stream has been flushed through the slice with the sequence number `through`: the last record
+// of the last run of the stream that was flushed is in that slice.
+message StreamThrough {
+  string tenant = 1;
+  uint64 id = 2;
+  uint64 through = 3;
+}
+
+// AdvanceStreams records how far streams have been flushed. For each entry, if `through` is above the stored one (or there is
+// none) and above the finalized prefix, the core stores it; otherwise it ignores the entry. Monotone, idempotent and
+// commutative. The whole request is rejected, and nothing is applied, with an InvalidRequest error with the reason `bad_through`,
+// if any `through` is 0 or above the number of the last slice adopted.
+message AdvanceStreamsRequest {
+  repeated StreamThrough streams = 1;
+}
+
+message AdvanceStreamsResponse {
+  // How many rows moved forward: were set, or raised.
+  int32 advanced = 1;
+}
+
+// GetStreamProgress returns how far each stream has been flushed, and the finalized prefix as of the same read. A leader read: a
+// follower that is behind would give a smaller number than the leader has recorded.
+message GetStreamProgressRequest {
+  repeated TenantStream streams = 1;
+}
+
+message GetStreamProgressResponse {
+  // One number for each stream of the request, in the same order: the stored `through`, or 0 for a stream that has no row (the
+  // core has not been told of one, or the finalized prefix has passed it and the core has deleted the row).
+  repeated uint64 through = 1;
+  // The finalized prefix as of the same read as `through`: the number before the first slice that is not finalized, or the number
+  // of the last slice adopted if all are (0 if none was adopted). Every record of every stream in the slices up to it is flushed,
+  // so it is a place where no run of any stream crosses. A reader that wants where a stream is flushed to takes the larger of its
+  // `through` and this number: a row that the prefix has reached is deleted, and reads as 0, but the prefix covers it.
+  uint64 finalized = 2;
+}
+
+// ---------------------------------------------------------------- table rows of the Ingester core
+
+// Slice is the part of a staging object this shard owns. Its seq is the number the core gave it when it adopted it.
+message Slice {
+  uint64 seq = 1;
+  string object_path = 2;
+  int64 offset = 3;
+  int64 length = 4;
+  uint32 key_lo = 5;
+  uint32 key_hi = 6;
+  // The core's clock when the slice was adopted (not the request time), so it never decreases with the slice's sequence number.
+  int64 adopted_at = 7;
+  // The core's clock when the slice was finalized; the slice is purged once the clock is the retain period past it.
+  int64 finalized_at = 8;
+}
+
+// Counters holds the number of the next slice, and the clock.
+message Counters {
+  reserved 1;
+  int64 clock = 2;
+  // The number the next new slice gets; zero is one.
+  uint64 next_seq = 3;
+}
+
+// StreamProgress is the row of a stream that has a run flushed beyond the finalized slices. The tenant and the ID of the stream
+// are in the key. The core deletes the row when the finalized prefix reaches `through`.
+message StreamProgress {
+  // The number of the slice that holds the last record of the last run of the stream that was flushed; never 0.
+  uint64 through = 1;
+}

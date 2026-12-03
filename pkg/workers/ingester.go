@@ -1,0 +1,1741 @@
+package workers
+
+import (
+	"cmp"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"runtime"
+	"slices"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/evrblk/monstera"
+	mrpc "github.com/evrblk/monstera/rpc"
+
+	"github.com/spiridonov/cowboy/pkg/chunk"
+	"github.com/spiridonov/cowboy/pkg/coreapis"
+	"github.com/spiridonov/cowboy/pkg/corepb"
+	"github.com/spiridonov/cowboy/pkg/ids"
+	"github.com/spiridonov/cowboy/pkg/limits"
+	"github.com/spiridonov/cowboy/pkg/localstore"
+	"github.com/spiridonov/cowboy/pkg/match"
+	"github.com/spiridonov/cowboy/pkg/objstore"
+	"github.com/spiridonov/cowboy/pkg/sharding"
+	"github.com/spiridonov/cowboy/pkg/staging"
+	"github.com/spiridonov/cowboy/pkg/topology"
+)
+
+// IngesterWorkerConfig configures the worker of one Ingester shard.
+type IngesterWorkerConfig struct {
+	Shard    topology.Shard
+	Ingester coreapis.IngesterClientApi
+	Indexer  coreapis.IndexerClientApi
+	// Staging is the StagingService client. Its methods but RegisterObject take the ID of the shard to call. Nil means the
+	// worker neither polls nor reports.
+	Staging coreapis.StagingServiceClientApi
+	// StagingLayout lists the StagingService shards, ordered by key range (DESIGN.md D30). The worker asks it every time it polls,
+	// reports or collects, so a split or a merge of the StagingService is seen at the next call. It is required when Staging is
+	// set; without it the poll and the reports fail.
+	StagingLayout topology.Layout
+	IdService     coreapis.IdServiceClientApi
+	// Limits are the tenants' active-stream limits, from which the IdService partition of a stream follows: the worker asks for the labels of
+	// the streams of a partition in one request (DESIGN.md 5.3). They must be the same as the IdService cores' limits.
+	Limits limits.Limits
+	Bucket objstore.Bucket
+	// KeyBits is the tenant's slice of the keyspace (32 is the whole keyspace).
+	KeyBits int
+
+	// Dir is where the worker keeps the lines it has downloaded, one file per tenant and stream (DESIGN.md, 5.5). The
+	// worker owns the directory: it clears it when it starts and removes it when it stops. Empty means a temporary
+	// directory.
+	Dir string
+	// CompactFiles is how many stream files one sync visits when it removes the data of slices that are gone.
+	CompactFiles int
+	// DownloadConcurrency is how many slices a sync fetches at once (DESIGN.md 5.5): the range GET, the decoding, the labels and the
+	// progress of the streams that are new. The lines are appended to the local store one slice after another, in the order of the
+	// slices, so what is limited is the memory of the slices that were fetched and are not appended yet. One would make the
+	// replica's rate the rate of one GET at a time.
+	DownloadConcurrency int
+	// AppendConcurrency is how many streams of a slice are appended to the local store at once. The streams of a slice are in files of
+	// their own, and the slices are appended one after another, so the order of the records of each stream does not change. One
+	// appends them one after another.
+	AppendConcurrency int
+
+	// LocalRetain is how long a slice's data stays queryable after the core stops listing it, and how long the lines of a flushed
+	// run stay on disk, which covers a lagging reader of the Indexer. It is measured on the clock of the core.
+	LocalRetain time.Duration
+	// The lines of a stream are cut into runs, and a run is flushed as chunks (DESIGN.md, 5.5, D32). A run starts at the first moment
+	// its stream is seen, the time the core adopted the slice of the stream's first line that is not flushed, and ends FlushMaxAge
+	// later, or at the end of the FlushWindow that moment is in, or when the chunk made of it is ChunkTargetBytes big (compressed, as
+	// measured by the local store from the lines themselves), whichever comes first. FlushWindow is the length of the Indexer's
+	// window (ids.WindowSize, the default; tests use small ones), so a chunk never spans two windows, and FlushMaxAge need not
+	// divide it. The cut depends on the slices, the clock of the core and the progress of the stream that the core holds, and nothing
+	// else, so every replica makes the same runs and the same chunks. All replicas of a shard must have the same ChunkTargetBytes,
+	// FlushMaxAge and FlushWindow: with different ones they cut different runs. A flush cycle takes at most FlushBatch runs at a time.
+	ChunkTargetBytes int64
+	FlushMaxAge      time.Duration
+	FlushWindow      time.Duration
+	FlushBatch       int
+
+	// How often the loops run. Time decides nothing in them: what is flushed, and when a run is closed, comes from the core.
+	SyncInterval   time.Duration
+	FlushInterval  time.Duration
+	TickInterval   time.Duration
+	GCInterval     time.Duration
+	ReportInterval time.Duration
+
+	Logger *slog.Logger
+}
+
+func (c *IngesterWorkerConfig) defaults() {
+	if c.LocalRetain == 0 {
+		c.LocalRetain = 10 * time.Minute
+	}
+	if c.ChunkTargetBytes == 0 {
+		c.ChunkTargetBytes = chunk.TargetBytes
+	}
+	if c.FlushMaxAge == 0 {
+		c.FlushMaxAge = 2 * time.Hour
+	}
+	if c.FlushWindow == 0 {
+		c.FlushWindow = ids.WindowSize
+	}
+	if c.FlushBatch == 0 {
+		c.FlushBatch = 5000
+	}
+	if c.CompactFiles == 0 {
+		c.CompactFiles = 1000
+	}
+	if c.DownloadConcurrency <= 0 {
+		c.DownloadConcurrency = 16
+	}
+	if c.AppendConcurrency <= 0 {
+		c.AppendConcurrency = min(8, runtime.GOMAXPROCS(0))
+	}
+	if c.SyncInterval == 0 {
+		c.SyncInterval = 100 * time.Millisecond
+	}
+	if c.FlushInterval == 0 {
+		c.FlushInterval = time.Second
+	}
+	if c.TickInterval == 0 {
+		c.TickInterval = time.Second
+	}
+	if c.GCInterval == 0 {
+		c.GCInterval = 10 * time.Second
+	}
+	if c.ReportInterval == 0 {
+		c.ReportInterval = 2 * time.Second
+	}
+	if c.KeyBits == 0 {
+		c.KeyBits = 32
+	}
+	if c.Logger == nil {
+		c.Logger = slog.Default()
+	}
+}
+
+type localSlice struct {
+	// gone says that the core stopped listing the slice, and goneAt is the clock of the core at that sync
+	gone   bool
+	goneAt int64
+}
+
+// sliceMeta is what the worker keeps of a slice the core lists: its number, the time it was adopted, on the core's clock, and the
+// object path, which the poll skips while the slice is not finalized.
+type sliceMeta struct {
+	seq       uint64
+	adoptedAt int64
+	path      string
+}
+
+type labelKey struct {
+	tenant string
+	id     ids.StreamID
+}
+
+type parsedLabels struct {
+	canon  string
+	parsed []ids.Label
+}
+
+// StreamResult is what a recent read returns for one stream.
+type StreamResult struct {
+	Labels  string
+	ID      ids.StreamID
+	Entries []chunk.Entry
+}
+
+// IngesterWorker runs next to one Ingester core. Its state is derived from the core and the
+// object store, so it can always be rebuilt; it changes the core only by sending
+// updates.
+type IngesterWorker struct {
+	cfg IngesterWorkerConfig
+
+	syncMu  sync.Mutex // serializes SyncOnce
+	flushMu sync.Mutex // serializes FlushOnce and Resume
+
+	mu     sync.RWMutex
+	slices map[uint64]*localSlice // the slices whose lines are on disk and count
+	labels map[labelKey]parsedLabels
+
+	// the lines of the slices, on disk; opened on first use
+	storeOnce sync.Once
+	store     *localstore.Store
+	storeErr  error
+	// what the syncs know of the core, under mu: the slices that are not finalized, in ascending order, how many of them from the
+	// start this replica holds, and the clock of the core as of the last read. A sync asks the core only for the slices after the
+	// last one it has listed, and for the finalized prefix, which takes slices off the front (DESIGN.md 5.5). listed is never
+	// written in place, so a reader that has taken it can go on reading it after the lock is let go.
+	listed []sliceMeta
+	nHeld  int
+	clock  int64
+	// the object paths of the slices in listed, which the core has for sure; the poll does not send them again. Under mu
+	listedPaths map[string]struct{}
+	// what only a sync touches, under syncMu: the highest slice number the core has listed, which is where the next listing starts;
+	// the finalized prefix the core last reported; the slice up to which the store has been told that slices are finalized; the
+	// slices listed that this replica does not hold, in the order they are downloaded in; the held slices that went finalized, in the
+	// order they did; and whether the next sync must go over every held slice, after a listing that was not believed.
+	maxSeen, prefix, forgotten uint64
+	todo                       []*corepb.SliceInfo
+	goneQueue                  []uint64
+	rescan                     bool
+	// the highest slice already reported to the core as flushed, under flushMu
+	finalized uint64
+
+	cancel context.CancelFunc // Start's RunReplica
+	wg     sync.WaitGroup
+
+	// The worker lives as long as its replica, and its parts come and go: the replica's part (RunReplica) runs on every replica while
+	// the shard is active, and the leader's (RunLeader) only while the replica leads. life ends when the worker stops, which ends every
+	// RunReplica and RunLeader; runWG waits for them; stopped, under lifeMu, keeps one that comes late from starting; following and
+	// leading count the ones that are running; reader is where the replica's part reads the core of its own replica, and leader where
+	// the leader's part sends its updates for the shard, if they were given a place other than the client.
+	life       context.Context
+	lifeCancel context.CancelFunc
+	lifeMu     sync.Mutex
+	stopped    bool
+	runWG      sync.WaitGroup
+	following  atomic.Int32
+	leading    atomic.Int32
+	reader     atomic.Pointer[readerCore]
+	leader     atomic.Pointer[leaderCore]
+	// closed ends when the loops have ended and the local store, if it was opened, is closed: what Stop waits for, for a while
+	closed    chan struct{}
+	closeOnce sync.Once
+	opened    atomic.Bool
+
+	// how many recent reads this replica has answered
+	recentReads atomic.Int64
+}
+
+// leaderCore is the Ingester API of the shard's own core that the leader's parts use.
+type leaderCore struct{ coreapis.IngesterClientApi }
+
+// NewIngesterWorker returns a worker with no local data. Call SyncOnce or Start.
+func NewIngesterWorker(cfg IngesterWorkerConfig) *IngesterWorker {
+	cfg.defaults()
+	w := &IngesterWorker{cfg: cfg, slices: map[uint64]*localSlice{}, labels: map[labelKey]parsedLabels{}, listedPaths: map[string]struct{}{}}
+	w.life, w.lifeCancel = context.WithCancel(context.Background())
+	w.closed = make(chan struct{})
+	return w
+}
+
+// localStore opens the store of lines on first use. The directory is cleared: the store is rebuilt from the slices the core
+// lists, not recovered.
+func (w *IngesterWorker) localStore() (*localstore.Store, error) {
+	w.storeOnce.Do(func() {
+		dir := w.cfg.Dir
+		if dir == "" {
+			var err error
+			if dir, err = os.MkdirTemp("", "cowboy-ingester-"); err != nil {
+				w.storeErr = err
+				return
+			}
+		}
+		w.store, w.storeErr = localstore.Open(dir, localstore.Params{MaxAge: w.cfg.FlushMaxAge, Window: w.cfg.FlushWindow, TargetBytes: w.cfg.ChunkTargetBytes})
+		w.opened.Store(true)
+	})
+	return w.store, w.storeErr
+}
+
+// ShardID is the shard this worker serves.
+func (w *IngesterWorker) ShardID() string { return w.cfg.Shard.ID }
+
+// Start runs the replica's part, RunReplica, in the background until Stop, with the client for its reads: for a process that does not
+// have Monstera run it (tests and tools).
+func (w *IngesterWorker) Start(ctx context.Context) {
+	ctx, w.cancel = context.WithCancel(ctx)
+	w.wg.Add(1)
+	go func() {
+		defer w.wg.Done()
+		_ = w.RunReplica(ctx, nil)
+	}()
+}
+
+// RunReplica runs the replica's part of the worker until ctx is done: the sync, which lists the slices of the core and downloads the ones
+// this replica does not have (DESIGN.md D9). Monstera calls it on every replica of the shard, the leader and the followers, once the
+// replica has caught up with what the shard has committed, and stops it when the shard stops being active, the replica is removed or the
+// node stops (a replica worker, M2). It only reads: the core it follows, which is core, the replica's own, read in the process and so as
+// current as the replica is, nil meaning the IngesterWorkerConfig's client, which reads the leader; the IdService for labels; the object
+// store. The leader's parts are RunLeader's. RunReplica returns when ctx is done or the worker stops, once its loop has ended.
+func (w *IngesterWorker) RunReplica(ctx context.Context, core coreapis.IngesterClientApi) error {
+	ctx, release, ok := w.begin(ctx)
+	if !ok {
+		return nil
+	}
+	defer release()
+	if core != nil {
+		rc := &readerCore{core}
+		w.reader.Store(rc)
+		defer w.reader.CompareAndSwap(rc, nil)
+	}
+	w.following.Add(1)
+	defer w.following.Add(-1)
+
+	var wg sync.WaitGroup
+	w.loop(ctx, &wg, w.cfg.SyncInterval, "sync", w.SyncSlicesOnce)
+	<-ctx.Done()
+	if !waitFor(&wg, leaderStopGrace) {
+		w.cfg.Logger.Warn("the replica's loop did not end in time: a call of its does not return", "shard", w.cfg.Shard.ID, "grace", leaderStopGrace)
+	}
+	return nil
+}
+
+// begin starts a run of one of the worker's parts: it says no if the worker has stopped, and otherwise gives a context that ends when ctx
+// does or the worker stops, and the function that ends the run.
+func (w *IngesterWorker) begin(ctx context.Context) (context.Context, func(), bool) {
+	w.lifeMu.Lock()
+	if w.stopped {
+		w.lifeMu.Unlock()
+		return nil, nil, false
+	}
+	w.runWG.Add(1)
+	w.lifeMu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(w.life, cancel)
+	return ctx, func() { stop(); cancel(); w.runWG.Done() }, true
+}
+
+// Following says whether a RunReplica is running: this replica is following the core and downloading its slices.
+func (w *IngesterWorker) Following() bool { return w.following.Load() > 0 }
+
+// ReadsOwnCore says whether the replica's part reads the core of its own replica, in the process, and not the leader's through the
+// client: it does when Monstera runs it (RunReplica was given the core).
+func (w *IngesterWorker) ReadsOwnCore() bool { return w.reader.Load() != nil }
+
+// reads is where the replica's part reads the core of its shard: its own replica while RunReplica has one, else the client.
+func (w *IngesterWorker) reads() coreapis.IngesterClientApi {
+	if rc := w.reader.Load(); rc != nil {
+		return rc.IngesterClientApi
+	}
+	return w.cfg.Ingester
+}
+
+// loop runs f every interval until ctx is done, as part of wg.
+func (w *IngesterWorker) loop(ctx context.Context, wg *sync.WaitGroup, every time.Duration, name string, f func(context.Context) error) {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				// a leader that has just lost its place is told so by its updates before its context is cancelled: that is a stop
+				// signal, not a failure
+				if err := f(ctx); err != nil && ctx.Err() == nil && !errors.Is(err, monstera.ErrWorkerHalted) && !errors.Is(err, monstera.ErrNotLeader) {
+					w.cfg.Logger.Warn("worker loop failed", "shard", w.cfg.Shard.ID, "loop", name, "error", err)
+				}
+			}
+		}
+	}()
+}
+
+// RunLeader runs the shard leader's parts of the worker until ctx is done: the poll that adopts the staging objects, the tick that
+// moves the clock of the core, the flush, the GC and the reports (DESIGN.md 5.5). Monstera calls it on the replica that leads the
+// shard, for as long as it leads (a shard worker, M2), and ctx is cancelled when it stops. The replica's own loop, the download of the
+// slices, runs on every replica and is RunReplica's. The parts are idempotent or conditional, because the leader that was and the leader
+// that is can run for a moment together. core is where they send their updates for the shard, the shard's own core; nil means the
+// IngesterWorkerConfig's client. RunLeader returns when ctx is done or the worker stops, once its loops have ended.
+func (w *IngesterWorker) RunLeader(ctx context.Context, core coreapis.IngesterClientApi) error {
+	ctx, release, ok := w.begin(ctx)
+	if !ok {
+		return nil
+	}
+	defer release()
+	if core != nil {
+		lc := &leaderCore{core}
+		w.leader.Store(lc)
+		defer w.leader.CompareAndSwap(lc, nil)
+	}
+	w.leading.Add(1)
+	defer w.leading.Add(-1)
+
+	var wg sync.WaitGroup
+	w.loop(ctx, &wg, w.cfg.SyncInterval, "poll", w.PollOnce)
+	w.loop(ctx, &wg, w.cfg.TickInterval, "tick", w.TickOnce)
+	w.loop(ctx, &wg, w.cfg.FlushInterval, "flush", func(ctx context.Context) error { _, err := w.FlushOnce(ctx); return err })
+	w.loop(ctx, &wg, w.cfg.GCInterval, "gc", w.GCOnce)
+	w.loop(ctx, &wg, w.cfg.ReportInterval, "report", w.ReportSlicesOnce)
+	<-ctx.Done()
+	if !waitFor(&wg, leaderStopGrace) {
+		w.cfg.Logger.Warn("the leader's loops did not end in time: a call of theirs does not return", "shard", w.cfg.Shard.ID, "grace", leaderStopGrace)
+	}
+	return nil
+}
+
+// leaderStopGrace is how long RunLeader waits for its loops to end once its context is done. A loop is in a call to the cluster,
+// and a call to a node that is stopping can wait for the stop to end, which waits for the leader's worker: the grace lets the
+// worker end, which is what Monstera asks of it, and the call ends when the node has stopped. stopGrace is the same for Stop.
+var (
+	leaderStopGrace = 3 * time.Second
+	stopGrace       = 5 * time.Second
+)
+
+// waitFor waits for wg for at most d, and says whether it finished.
+func waitFor(wg *sync.WaitGroup, d time.Duration) bool {
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
+// RecentReads is how many recent reads this replica has been asked for: the reads a Querier sent it, which with a zone (M1) are
+// the replicas of the Querier's own zone.
+func (w *IngesterWorker) RecentReads() int64 { return w.recentReads.Load() }
+
+// Leading says whether a RunLeader is running: this replica is doing the leader's work now.
+func (w *IngesterWorker) Leading() bool { return w.leading.Load() > 0 }
+
+// core is where the leader's parts send their updates for the shard: the shard's own core while RunLeader has one, else the client.
+func (w *IngesterWorker) core() coreapis.IngesterClientApi {
+	if lc := w.leader.Load(); lc != nil {
+		return lc.IngesterClientApi
+	}
+	return w.cfg.Ingester
+}
+
+// Close stops the worker; it is what the core calls when its replica goes away.
+func (w *IngesterWorker) Close() { w.Stop() }
+
+// Stop ends every RunReplica and RunLeader, waits for them, and closes the local store. A loop that is in a call that does
+// not return, which the node that is stopping can cause (see leaderStopGrace), does not hold Stop up for more than stopGrace: the
+// store is closed when the loop ends.
+func (w *IngesterWorker) Stop() {
+	w.lifeMu.Lock()
+	w.stopped = true
+	w.lifeMu.Unlock()
+	w.lifeCancel()
+	if w.cancel != nil {
+		w.cancel()
+	}
+	go func() {
+		w.wg.Wait()
+		w.runWG.Wait()
+		w.closeOnce.Do(func() {
+			if w.opened.Load() && w.store != nil {
+				_ = w.store.Close()
+			}
+			close(w.closed)
+		})
+	}()
+	select {
+	case <-w.closed:
+	case <-time.After(stopGrace):
+		w.cfg.Logger.Warn("the worker's loops did not end in time: a call of theirs does not return; the local store closes when they do", "shard", w.cfg.Shard.ID, "grace", stopGrace)
+	}
+}
+
+// ---------------------------------------------------------------- sync
+
+// pollPage is how many objects one ListPending returns.
+const pollPage = 200
+
+// errNoStagingLayout is what a worker that has a StagingService client and no layout of the service says.
+var errNoStagingLayout = errors.New("ingester worker: StagingLayout is required when Staging is set")
+
+// stagingShards lists the StagingService shards, ordered by key range.
+func (w *IngesterWorker) stagingShards() ([]topology.Shard, error) {
+	if w.cfg.StagingLayout == nil {
+		return nil, errNoStagingLayout
+	}
+	shards, err := w.cfg.StagingLayout.Shards()
+	if err != nil {
+		return nil, fmt.Errorf("list staging shards: %w", err)
+	}
+	if len(shards) == 0 {
+		return nil, errors.New("the staging layout lists no shards")
+	}
+	return shards, nil
+}
+
+// PollOnce adopts the staging objects that have data in this shard's range and that nobody has adopted yet (DESIGN.md D8, D30). It
+// is the shard leader's job (RunLeader). Adoption is a set: it asks every StagingService shard for the unadopted objects of the
+// range, page by page, drops the objects it listed twice (an object can show on two shards around a split) and the ones the core
+// is known to have, and sends the rest to the core in order of (registered_at, path), so that the numbers the core gives do not
+// depend on the order the shards answered in. The core adopts a path once, so two pollers that overlap or a poll that repeats
+// adopt nothing twice, and an object that is not adopted stays listed until the shard's `adopted` mark reaches the StagingService.
+// A StagingService shard that fails does not stop the others: what was listed is adopted and the errors are joined.
+func (w *IngesterWorker) PollOnce(ctx context.Context) error {
+	if w.cfg.Staging == nil {
+		return nil
+	}
+	shards, err := w.stagingShards()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	seen := map[string]struct{}{}
+	var fresh []*corepb.StagedSlice
+	for _, sh := range shards {
+		listed, err := w.listPending(ctx, sh.ID)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("staging shard %s: %w", sh.ID, err))
+		}
+		for _, s := range listed {
+			if w.pathListed(s.Path) {
+				continue
+			}
+			if _, ok := seen[s.Path]; ok {
+				continue
+			}
+			seen[s.Path] = struct{}{}
+			fresh = append(fresh, s)
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	slices.SortFunc(fresh, func(a, b *corepb.StagedSlice) int {
+		return cmp.Or(cmp.Compare(a.RegisteredAt, b.RegisteredAt), cmp.Compare(a.Path, b.Path))
+	})
+	for len(fresh) > 0 {
+		n := min(len(fresh), corepb.MaxBatch)
+		if _, err := w.core().AdoptSlices(ctx, &corepb.AdoptSlicesRequest{Slices: fresh[:n]}, w.cfg.Shard.ID); err != nil {
+			errs = append(errs, fmt.Errorf("adopt slices: %w", err))
+			break
+		}
+		fresh = fresh[n:]
+	}
+	return errors.Join(errs...)
+}
+
+// pathListed says whether the core is known to have the slice of this object: it is one of the slices the syncs have listed that
+// are not finalized.
+func (w *IngesterWorker) pathListed(path string) bool {
+	w.mu.RLock()
+	_, ok := w.listedPaths[path]
+	w.mu.RUnlock()
+	return ok
+}
+
+// listPending reads every page of the unadopted objects of this shard's range from one StagingService shard. On an error it
+// returns the slices it has read so far.
+func (w *IngesterWorker) listPending(ctx context.Context, stagingShard string) ([]*corepb.StagedSlice, error) {
+	var out []*corepb.StagedSlice
+	var after []byte
+	for {
+		lr, err := w.cfg.Staging.ListPending(ctx, &corepb.ListPendingRequest{
+			KeyLo: uint32(w.cfg.Shard.Lower), KeyHi: uint32(w.cfg.Shard.Upper), After: after, Limit: pollPage,
+		}, stagingShard)
+		if err != nil {
+			return out, fmt.Errorf("list pending objects: %w", err)
+		}
+		out = append(out, lr.Slices...)
+		if len(lr.Next) == 0 {
+			return out, nil
+		}
+		after = lr.Next
+	}
+}
+
+// TickOnce sends the core a Tick, which moves its clock to the time of the request. The core's clock is the only time the worker
+// goes by, and it moves with every update, but a shard that gets no slices needs this to move at all. It is the leader's job
+// (RunLeader).
+func (w *IngesterWorker) TickOnce(ctx context.Context) error {
+	_, err := w.core().Tick(ctx, &corepb.TickRequest{}, w.cfg.Shard.ID)
+	return err
+}
+
+// SyncOnce makes the local store match the core: it adopts new staging objects, downloads slices it does not have, forgets
+// the runs of slices that are finalized, and drops slices the core no longer lists, after the retain period. All its decisions
+// follow the core's clock.
+//
+// A poll that fails, because a StagingService shard cannot be reached, does not stop the rest: a shard that is missed only delays
+// the objects it lists (DESIGN.md D30), while what the core has already adopted must go on being downloaded, flushed and reported,
+// and the clock must go on being read. The sync carries on and returns the error of the poll, joined with any error of its own.
+func (w *IngesterWorker) SyncOnce(ctx context.Context) error {
+	w.syncMu.Lock()
+	defer w.syncMu.Unlock()
+
+	pollErr := w.PollOnce(ctx)
+	return errors.Join(pollErr, w.syncSlices(ctx))
+}
+
+// SyncSlicesOnce is the part of SyncOnce that every replica runs: it follows the core without polling the StagingService, which
+// is the leader's (RunLeader).
+func (w *IngesterWorker) SyncSlicesOnce(ctx context.Context) error {
+	w.syncMu.Lock()
+	defer w.syncMu.Unlock()
+	return w.syncSlices(ctx)
+}
+
+// listPage is how many slices one ListSlices asks for.
+var listPage = 1000
+
+// syncSlices is the part of SyncOnce that follows the core: it lists the slices that are new, downloads the ones it does not have,
+// forgets the runs of the finalized and compacts the store. w.syncMu is held.
+//
+// The core numbers the slices in the order it adopts them and finalizes them from the front, so the slices that are not finalized are
+// the ones above the finalized prefix, and a worker that has listed the slices up to a number needs only the ones after it, and the
+// prefix, to have them all (ListSlices). What it keeps between syncs is the list of the slices that are not finalized: new ones go on
+// the end, and the ones the prefix has reached come off the front. A listing is applied whole or not at all. The clock and the prefix
+// only go forward here, so an answer from a replica that is behind, which a deposed leader can give for a moment, changes nothing.
+func (w *IngesterWorker) syncSlices(ctx context.Context) error {
+	var fresh []*corepb.SliceInfo
+	var clock int64
+	var prefix uint64
+	after, first := w.maxSeen, true
+	for {
+		r, err := w.reads().ListSlices(ctx, &corepb.ListSlicesRequest{AfterSeq: after, Limit: int32(listPage)}, w.cfg.Shard.ID)
+		if err != nil {
+			return err
+		}
+		if first {
+			// the clock of the first page: every slice adopted before it is on a page that is read after it, or was listed before,
+			// and a slice adopted from then on has a time at or past it
+			clock, first = r.Clock, false
+		}
+		prefix = max(prefix, r.Finalized)
+		for _, s := range r.Slices {
+			if s.Seq <= after || s.Seq <= r.Finalized {
+				// the core lists slices in ascending order, after the one asked for and above its prefix: what this list says does
+				// not fit what the worker knows. List everything again, from the start, at the next sync.
+				w.forgetListing()
+				return fmt.Errorf("list slices: slice %d after %d, with %d finalized", s.Seq, after, r.Finalized)
+			}
+			fresh = append(fresh, s)
+			after = s.Seq
+		}
+		if len(r.Slices) < listPage {
+			break
+		}
+	}
+
+	st, err := w.localStore()
+	if err != nil {
+		return err
+	}
+	retain := int64(w.cfg.LocalRetain)
+	w.mu.Lock()
+	w.clock = max(w.clock, clock)
+	clock = w.clock
+	w.prefix = max(w.prefix, prefix)
+	for _, s := range fresh {
+		w.listed = append(w.listed, sliceMeta{s.Seq, s.AdoptedAt, s.ObjectPath})
+		w.listedPaths[s.ObjectPath] = struct{}{}
+		w.maxSeen = s.Seq
+	}
+	// the slices the prefix has reached are finalized: they are not listed any more, and the ones this replica holds are gone, which
+	// is to say that they stop counting after the retain period
+	n := 0
+	for n < len(w.listed) && w.listed[n].seq <= w.prefix {
+		m := w.listed[n]
+		delete(w.listedPaths, m.path)
+		w.markGone(m.seq, clock)
+		n++
+	}
+	w.listed = w.listed[n:]
+	w.nHeld = max(0, w.nHeld-n)
+	if w.rescan {
+		// the listing was started again: a held slice that is finalized and was never listed on the way is found by looking at all
+		for seq := range w.slices {
+			if seq <= w.prefix {
+				w.markGone(seq, clock)
+			}
+		}
+		w.rescan = false
+	}
+	for len(w.goneQueue) > 0 {
+		seq := w.goneQueue[0]
+		if ls, ok := w.slices[seq]; ok {
+			if clock-ls.goneAt < retain {
+				break
+			}
+			delete(w.slices, seq)
+		}
+		w.goneQueue = w.goneQueue[1:]
+	}
+	// the slices to download: the ones listed that are not held, and not finalized by now
+	for len(w.todo) > 0 && w.todo[0].Seq <= w.prefix {
+		w.todo = w.todo[1:]
+	}
+	for _, s := range fresh {
+		if _, held := w.slices[s.Seq]; !held && s.Seq > w.prefix {
+			w.todo = append(w.todo, s)
+		}
+	}
+	w.extendHeld()
+	through := w.prefix
+	w.mu.Unlock()
+
+	// Everything up to the prefix is finalized, and so flushed, by this replica or by another: a run that ends there is done.
+	if through > w.forgotten {
+		st.Forget(through, clock)
+		w.forgotten = through
+	}
+
+	if err := w.downloadTodo(ctx, st); err != nil {
+		return err
+	}
+	if _, _, err := st.Compact(clock, retain, w.cfg.CompactFiles); err != nil {
+		return fmt.Errorf("compact local store: %w", err)
+	}
+	return nil
+}
+
+// markGone says that a held slice is finalized as of this clock. w.mu is held for writing.
+func (w *IngesterWorker) markGone(seq uint64, clock int64) {
+	if ls, ok := w.slices[seq]; ok && !ls.gone {
+		ls.gone, ls.goneAt = true, clock
+		w.goneQueue = append(w.goneQueue, seq)
+	}
+}
+
+// forgetListing drops what the syncs know of the core's slices, so that the next one lists them all again. The slices that are held
+// stay held: they are not downloaded twice.
+func (w *IngesterWorker) forgetListing() {
+	w.mu.Lock()
+	w.listed, w.listedPaths, w.nHeld = nil, map[string]struct{}{}, 0
+	w.mu.Unlock()
+	w.maxSeen, w.prefix, w.todo, w.rescan = 0, 0, nil, true
+}
+
+// extendHeld counts the held slices at the start of the listed ones on from where the count was: the slices are downloaded in
+// order, so the ones that are held are a run from the start. w.mu is held for writing.
+func (w *IngesterWorker) extendHeld() {
+	for w.nHeld < len(w.listed) && w.slices[w.listed[w.nHeld].seq] != nil {
+		w.nHeld++
+	}
+}
+
+// recountHeld counts the slices at the start of the listed ones that this replica holds. w.mu is held for writing.
+func (w *IngesterWorker) recountHeld() {
+	n := 0
+	for n < len(w.listed) && w.slices[w.listed[n].seq] != nil {
+		n++
+	}
+	w.nHeld = n
+}
+
+// counts says whether the lines of a slice are served from the local store.
+func (w *IngesterWorker) counts(seq uint64) bool {
+	w.mu.RLock()
+	_, ok := w.slices[seq]
+	w.mu.RUnlock()
+	return ok
+}
+
+// reportBatch is how many owed reports one page of ReportSlicesOnce reads from the core, and so the most marks one ReportSlices
+// carries.
+const reportBatch = 5000
+
+// maxReportPages is how many pages of the core's outbox one ReportSlicesOnce reads, so one call is bounded (at most 100,000
+// reports) when many are owed or when a StagingService shard fails and its reports stay behind. The next call starts again from the
+// front of the outbox, which holds what was left.
+const maxReportPages = 20
+
+// rangeMismatch says whether err is a StagingService shard saying that a path of a ReportSlices is not in its range: the layout
+// of the caller is old.
+func rangeMismatch(err error) bool {
+	var ae *mrpc.Error
+	if !errors.As(err, &ae) || ae.Code != mrpc.InvalidRequest {
+		return false
+	}
+	for _, c := range ae.Context {
+		if c.Key == "reason" && c.Value == "range_mismatch" {
+			return true
+		}
+	}
+	return false
+}
+
+// shardReport is the marks of one page of reports that one StagingService shard owns, and the numbers of the reports they come from.
+type shardReport struct {
+	req *corepb.ReportSlicesRequest
+	ids []uint64
+}
+
+// ReportSlicesOnce delivers the marks the core owes the StagingService, both kinds: `adopted` for each slice the core adopted and
+// `flushed` for each it finalized (DESIGN.md 5.4, 5.5). It reads the owed reports page by page, at most reportBatch reports a page
+// and at most maxReportPages pages a call. A mark is narrowed to this shard's range: a slice can be wider than the shard after a
+// split, and a shard only speaks for its own part. A report whose range does not meet the shard's has nothing to say and is
+// acknowledged without being sent. The rest of a page are grouped by the StagingService shard that owns the path (sharding.ByObject,
+// in the layout as it is now, asked again for every page) and each shard gets one ReportSlices for the page.
+//
+// The core keeps a mark until it is acknowledged here, and only the marks of the shards that took them are acknowledged, page by
+// page, so a failure or a restart in between only repeats a mark (marks are idempotent). A shard that fails does not stop the
+// others, nor the next pages. A shard that answers range_mismatch says that the layout is old: nothing of it is acknowledged, and
+// the next page, or the next call, asks the layout again. A report that was left owed stays in the outbox, but the call does not
+// read its page again: the next page starts after the last report of the one before (ListReports after_id), so the reports of a
+// failing shard cannot hold up those of the others. The next call starts from the front of the outbox and meets them again. The
+// errors of the call are joined and returned at the end; a failure to read or to acknowledge the outbox ends the call at once.
+func (w *IngesterWorker) ReportSlicesOnce(ctx context.Context) error {
+	if w.cfg.Staging == nil {
+		return nil
+	}
+	if w.cfg.StagingLayout == nil {
+		return errNoStagingLayout
+	}
+	var errs []error
+	after := uint64(0)
+	for page := 0; page < maxReportPages; page++ {
+		lr, err := w.core().ListReports(ctx, &corepb.ListReportsRequest{Limit: reportBatch, AfterId: after}, w.cfg.Shard.ID)
+		if err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		if len(lr.Reports) == 0 {
+			break
+		}
+		after = lr.Reports[len(lr.Reports)-1].Id
+		shards, err := w.stagingShards()
+		if err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		acked, delivery := w.deliver(ctx, shards, lr.Reports)
+		errs = append(errs, delivery...)
+		if len(acked) > 0 {
+			if _, err := w.core().AckReports(ctx, &corepb.AckReportsRequest{Ids: acked}, w.cfg.Shard.ID); err != nil {
+				return errors.Join(append(errs, fmt.Errorf("acknowledge reports: %w", err))...)
+			}
+		}
+		if len(lr.Reports) < reportBatch || ctx.Err() != nil {
+			break
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// deliver sends the marks of the reports to the StagingService shards that own them, one ReportSlices for each shard, in the
+// order of the layout. It returns the numbers of the reports that are done, which are the ones that need no mark and the ones whose
+// shard took them, in ascending order, and one error for each thing that went wrong. A report that is not in the numbers is still
+// owed.
+func (w *IngesterWorker) deliver(ctx context.Context, shards []topology.Shard, reports []*corepb.Report) (acked []uint64, errs []error) {
+	byShard := map[string]*shardReport{}
+	for _, r := range reports {
+		// A slice can be wider than the shard after a split: the shard only speaks for its own part.
+		lo, hi := max(r.KeyLo, uint32(w.cfg.Shard.Lower)), min(r.KeyHi, uint32(w.cfg.Shard.Upper))
+		if lo > hi {
+			acked = append(acked, r.Id)
+			continue
+		}
+		owner, ok := topology.Find(shards, sharding.ByObject(r.Path))
+		if !ok {
+			errs = append(errs, fmt.Errorf("no staging shard owns %s", r.Path))
+			continue
+		}
+		mark := &corepb.SliceMark{Path: r.Path, KeyLo: lo, KeyHi: hi}
+		sr := byShard[owner.ID]
+		if sr == nil {
+			sr = &shardReport{req: &corepb.ReportSlicesRequest{}}
+			byShard[owner.ID] = sr
+		}
+		switch r.Kind {
+		case corepb.ReportKind_REPORT_KIND_ADOPTED:
+			sr.req.Adopted = append(sr.req.Adopted, mark)
+		case corepb.ReportKind_REPORT_KIND_FLUSHED:
+			sr.req.Flushed = append(sr.req.Flushed, mark)
+		default:
+			errs = append(errs, fmt.Errorf("report %d of %s has the unknown kind %v", r.Id, r.Path, r.Kind))
+			continue
+		}
+		sr.ids = append(sr.ids, r.Id)
+	}
+	for _, sh := range shards {
+		sr := byShard[sh.ID]
+		if sr == nil {
+			continue
+		}
+		if _, err := w.cfg.Staging.ReportSlices(ctx, sr.req, sh.ID); err != nil {
+			if rangeMismatch(err) {
+				err = fmt.Errorf("the staging layout is old: %w", err)
+			}
+			errs = append(errs, fmt.Errorf("report slices to staging shard %s: %w", sh.ID, err))
+			continue
+		}
+		acked = append(acked, sr.ids...)
+	}
+	slices.Sort(acked)
+	return acked, errs
+}
+
+// fetched is a slice that has been read from the object store and made ready to append: decoded, cut to this shard's streams, with
+// their labels known and, for the streams that the store had no entry for when it was read, the progress the core holds.
+type fetched struct {
+	info   *corepb.SliceInfo
+	recs   []fetchedRecord
+	floors map[localstore.Key]uint64
+}
+
+// fetchedRecord is the lines of one stream in one slice.
+type fetchedRecord struct {
+	key     localstore.Key
+	entries []chunk.Entry
+}
+
+// downloadTodo downloads the slices of w.todo, in order. Up to DownloadConcurrency slices are fetched at once (fetch), which is where
+// the time goes: the range GET waits for the object store, and the rest of a fetch is the decoding and a call or two for labels and
+// progress. The lines are appended to the store, and the slice counted held, one slice after another in the order of the slices (apply),
+// because the store takes the records of a stream in that order and the slices a replica holds must be a run from the start of the list.
+// A slice that fails stops the appending there: the ones before it are held, it and the ones after it stay in w.todo and are tried again
+// at the next sync, in order, and what was fetched of them is dropped. When it returns no fetch is running. w.syncMu is held.
+func (w *IngesterWorker) downloadTodo(ctx context.Context, st *localstore.Store) error {
+	todo := w.todo
+	if len(todo) == 0 {
+		return nil
+	}
+	type result struct {
+		f   *fetched
+		err error
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+	results := make([]chan result, len(todo))
+	for i := range results {
+		results[i] = make(chan result, 1)
+	}
+	// a slot is taken when a fetch starts and given back when its slice is appended, so the slices that are fetched and wait for
+	// their turn are counted too
+	slots := make(chan struct{}, max(1, w.cfg.DownloadConcurrency))
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i, info := range todo {
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				f, err := w.fetch(ctx, st, info)
+				results[i] <- result{f, err}
+			}()
+		}
+	}()
+	for i, info := range todo {
+		var r result
+		select {
+		case r = <-results[i]:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if r.err != nil {
+			return fmt.Errorf("slice %d: %w", info.Seq, r.err)
+		}
+		ls, err := w.apply(ctx, st, r.f)
+		if err != nil {
+			return fmt.Errorf("slice %d: %w", info.Seq, err)
+		}
+		w.mu.Lock()
+		w.slices[info.Seq] = ls
+		w.extendHeld()
+		w.mu.Unlock()
+		w.todo = w.todo[1:]
+		<-slots
+	}
+	return nil
+}
+
+// fetch reads one slice's byte range and decodes it. A slice covers a whole range of buckets, which after a split can be wider than
+// this shard: the lines of streams outside the shard belong to a sibling and are dropped here. It does not change the store, so any
+// number of slices can be fetched at once, in any order. The streams that the store has no entry for are looked up with the progress the
+// core holds for them, which has to be read after the listing that named the slice (it is, the fetch runs in the sync that listed it
+// or a later one) and before the first line of the stream is appended. The number is a place a stream may start at, and an older one
+// than the apply would read only makes a replica cut runs that were flushed already (apply, and DESIGN.md 5.5).
+func (w *IngesterWorker) fetch(ctx context.Context, st *localstore.Store, info *corepb.SliceInfo) (*fetched, error) {
+	raw, err := w.cfg.Bucket.GetRange(ctx, info.ObjectPath, info.Offset, info.Length)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) != info.Length {
+		return nil, fmt.Errorf("short read of %s: %d of %d bytes", info.ObjectPath, len(raw), info.Length)
+	}
+	all, err := staging.Decode(raw)
+	if err != nil {
+		return nil, err
+	}
+	data := all[:0]
+	for _, sd := range all {
+		if w.cfg.Shard.Contains(sharding.ByStream(sd.Tenant, sd.ID, w.cfg.KeyBits)) {
+			data = append(data, sd)
+		}
+	}
+	if err := w.resolveLabels(ctx, data); err != nil {
+		return nil, err
+	}
+	f := &fetched{info: info, recs: make([]fetchedRecord, 0, len(data))}
+	for _, sd := range data {
+		es := make([]chunk.Entry, len(sd.Entries))
+		for i, e := range sd.Entries {
+			es[i] = chunk.Entry{Ts: e.Ts, Line: e.Line}
+		}
+		f.recs = append(f.recs, fetchedRecord{localstore.Key{Tenant: sd.Tenant, ID: sd.ID}, es})
+	}
+	var keys []localstore.Key
+	for _, r := range f.recs {
+		if !st.Has(r.key) {
+			keys = append(keys, r.key)
+		}
+	}
+	if len(keys) > 0 {
+		floors, err := w.streamFloors(ctx, keys)
+		if err != nil {
+			return nil, err
+		}
+		f.floors = make(map[localstore.Key]uint64, len(keys))
+		for i, k := range keys {
+			f.floors[k] = floors[i]
+		}
+	}
+	return f, nil
+}
+
+// apply writes the lines of a fetched slice to the store. A stream that the store has no entry for starts at the progress the core
+// holds for it, and not at its first line in the slices this replica lists, which may be the middle of a run that was flushed
+// already: the progress that fetch read is used, and read now for a stream that had an entry then and has none now (it was forgotten).
+// A failure leaves records of a slice that is not in the map: they do not count, and Compact removes them; the next sync does the
+// slice again. Slices must be applied in the order of their numbers.
+func (w *IngesterWorker) apply(ctx context.Context, st *localstore.Store, f *fetched) (*localSlice, error) {
+	var missing []localstore.Key
+	for _, r := range f.recs {
+		if st.Has(r.key) {
+			continue
+		}
+		if floor, ok := f.floors[r.key]; ok {
+			st.Seed(r.key, floor)
+		} else {
+			missing = append(missing, r.key)
+		}
+	}
+	if len(missing) > 0 {
+		floors, err := w.streamFloors(ctx, missing)
+		if err != nil {
+			return nil, err
+		}
+		for i, k := range missing {
+			st.Seed(k, floors[i])
+		}
+	}
+	// A line is as old as its slice is: the core says when the slice was adopted, the same on every replica, and that time cuts the
+	// stream's runs. The time this replica downloaded it would cut different runs on every replica.
+	if err := w.appendAll(st, f); err != nil {
+		return nil, err
+	}
+	return &localSlice{}, nil
+}
+
+// appendAll appends the lines of a slice to the streams' files, up to AppendConcurrency streams at once. A stream is in the slice once,
+// and the slices are appended one after another, so each file gets its records in the order of the slices whatever the order the
+// streams are done in. When one fails the others that are running finish and no more are started; the records that were appended stay,
+// and the next sync does the slice again (a record that is in the store is not appended twice).
+func (w *IngesterWorker) appendAll(st *localstore.Store, f *fetched) error {
+	n := min(w.cfg.AppendConcurrency, len(f.recs))
+	if n <= 1 {
+		for _, r := range f.recs {
+			if err := st.Append(r.key, f.info.Seq, f.info.AdoptedAt, r.entries); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var next atomic.Int64
+	var failed atomic.Bool
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for g := 0; g < n; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !failed.Load() {
+				i := int(next.Add(1)) - 1
+				if i >= len(f.recs) {
+					return
+				}
+				r := f.recs[i]
+				if err := st.Append(r.key, f.info.Seq, f.info.AdoptedAt, r.entries); err != nil {
+					errs[g] = err
+					failed.Store(true)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// streamFloors reads from the core how far each stream is flushed, in batches of at most MaxBatch streams, and returns the answers in the
+// order of keys. It is a read of the leader of the shard, so it is not older than the slices this replica has listed. The numbers are
+// the places where the store may start the stream, see floorOf.
+func (w *IngesterWorker) streamFloors(ctx context.Context, keys []localstore.Key) ([]uint64, error) {
+	out := make([]uint64, 0, len(keys))
+	for lo := 0; lo < len(keys); lo += corepb.MaxBatch {
+		part := keys[lo:min(lo+corepb.MaxBatch, len(keys))]
+		req := &corepb.GetStreamProgressRequest{Streams: make([]*corepb.TenantStream, len(part))}
+		for i, k := range part {
+			req.Streams[i] = &corepb.TenantStream{Tenant: k.Tenant, Id: uint64(k.ID)}
+		}
+		resp, err := w.reads().GetStreamProgress(ctx, req, w.cfg.Shard.ID)
+		if err != nil {
+			return nil, fmt.Errorf("get stream progress: %w", err)
+		}
+		if len(resp.Through) != len(part) {
+			return nil, fmt.Errorf("get stream progress: %d numbers for %d streams", len(resp.Through), len(part))
+		}
+		for _, through := range resp.Through {
+			out = append(out, floorOf(through, resp.Finalized))
+		}
+	}
+	return out, nil
+}
+
+// floorOf is where a stream starts, from what the core says of it: the number of the last slice of its last flushed run (through, 0
+// if it has no row), and the finalized prefix as of the same read (finalized), everything in which is flushed. The core deletes the
+// row of a stream when the prefix reaches it, so between a replica's listing of the slices and its read of the progress the leader can
+// finalize slices that hold the stream's records and the row goes: through is then 0, and a run started at the first record the
+// replica lists would begin in the middle of one that was flushed. The records at or below either number are flushed. It is the one
+// place the two meet; the seed and the check before a flush both use it.
+func floorOf(through, finalized uint64) uint64 { return max(through, finalized) }
+
+// resolveLabels fetches the labels of streams the cache does not know yet from the IdService.
+func (w *IngesterWorker) resolveLabels(ctx context.Context, data []staging.StreamData) error {
+	need := map[string][]uint64{}
+	w.mu.RLock()
+	for _, sd := range data {
+		if _, ok := w.labels[labelKey{sd.Tenant, sd.ID}]; !ok {
+			need[sd.Tenant] = append(need[sd.Tenant], uint64(sd.ID))
+		}
+	}
+	w.mu.RUnlock()
+	if len(need) == 0 {
+		return nil
+	}
+	tenants := make([]string, 0, len(need))
+	for t := range need {
+		tenants = append(tenants, t)
+	}
+	sort.Strings(tenants)
+	for _, tenant := range tenants {
+		// a request names one partition of the tenant, so the streams are grouped by it (a tenant of one partition is one group)
+		partitions := w.cfg.Limits.Partitions(tenant)
+		groups := map[uint32][]uint64{}
+		var order []uint32
+		for _, id := range dedupU64(need[tenant]) {
+			part := sharding.PartitionOf(ids.StreamID(id), partitions)
+			if _, ok := groups[part]; !ok {
+				order = append(order, part)
+			}
+			groups[part] = append(groups[part], id)
+		}
+		for _, part := range order {
+			idl := groups[part]
+			for len(idl) > 0 {
+				n := min(len(idl), corepb.MaxBatch)
+				refs := make([]*corepb.StreamRef, n)
+				for i, id := range idl[:n] {
+					refs[i] = &corepb.StreamRef{Id: id}
+				}
+				r, err := w.cfg.IdService.GetStreams(ctx, &corepb.GetStreamsRequest{Tenant: tenant, Streams: refs, Partition: part, Partitions: uint32(partitions)})
+				if err != nil {
+					return fmt.Errorf("get streams: %w", err)
+				}
+				w.mu.Lock()
+				for i, l := range r.Labels {
+					if l == "" {
+						w.mu.Unlock()
+						return fmt.Errorf("stream %d of tenant %q is not registered", idl[i], tenant)
+					}
+					ps, err := ids.ParseCanonical(l)
+					if err != nil {
+						w.mu.Unlock()
+						return err
+					}
+					w.labels[labelKey{tenant, ids.StreamID(idl[i])}] = parsedLabels{canon: l, parsed: ps}
+				}
+				w.mu.Unlock()
+				idl = idl[n:]
+			}
+		}
+	}
+	return nil
+}
+
+func dedupU64(in []uint64) []uint64 {
+	sort.Slice(in, func(i, j int) bool { return in[i] < in[j] })
+	out := in[:0]
+	for i, v := range in {
+		if i == 0 || v != in[i-1] {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// ---------------------------------------------------------------- recent reads
+
+// defaultRecentBytes is the size of a page of a recent read when the request names none.
+const defaultRecentBytes = 4 << 20
+
+// recentCursor is where a page of a recent read ended: the first stream, and in it the first timestamp, that the next page
+// starts with.
+type recentCursor struct {
+	id ids.StreamID
+	ts int64
+}
+
+func (c recentCursor) encode() []byte {
+	b := make([]byte, 16)
+	binary.BigEndian.PutUint64(b, uint64(c.id))
+	binary.BigEndian.PutUint64(b[8:], uint64(c.ts))
+	return b
+}
+
+func decodeRecentCursor(b []byte) (recentCursor, error) {
+	if len(b) != 16 {
+		return recentCursor{}, fmt.Errorf("bad recent cursor of %d bytes", len(b))
+	}
+	return recentCursor{ids.StreamID(binary.BigEndian.Uint64(b)), int64(binary.BigEndian.Uint64(b[8:]))}, nil
+}
+
+// QueryRecent returns one page of the local lines of the tenant's streams that match, with start <= ts < end, streams in
+// ascending order of ID and entries in order of time. A page ends at the size the request asks for (or 4 MiB) and never in the
+// middle of a timestamp, and the cursor of the response says where the next page starts. Data that has been flushed but not yet
+// purged is still returned: callers merge and deduplicate with what the Indexer finds.
+//
+// It reads only what the worker already holds and never calls the StagingService or the core, so a read costs the same however
+// busy the write path is. A pushed line shows up after the next SyncOnce of the sync loop (SyncInterval plus the download);
+// there is no read-your-writes guarantee. This is what the core's QueryRecent read method calls, on any replica.
+func (w *IngesterWorker) QueryRecent(ctx context.Context, req *corepb.QueryRecentRequest) (*corepb.QueryRecentResponse, error) {
+	w.recentReads.Add(1)
+	set, err := match.Compile(req.Matchers)
+	if err != nil {
+		return nil, err
+	}
+	st, err := w.localStore()
+	if err != nil {
+		return nil, err
+	}
+	budget := int(req.MaxBytes)
+	if budget <= 0 {
+		budget = defaultRecentBytes
+	}
+	var cur recentCursor
+	if len(req.Cursor) > 0 {
+		if cur, err = decodeRecentCursor(req.Cursor); err != nil {
+			return nil, err
+		}
+	}
+	resp := &corepb.QueryRecentResponse{}
+	used := 0
+	for _, id := range st.Streams(req.Tenant) {
+		if len(req.Cursor) > 0 && id < cur.id {
+			continue
+		}
+		w.mu.RLock()
+		pl, have := w.labels[labelKey{req.Tenant, id}]
+		w.mu.RUnlock()
+		if !have || !set.Matches(pl.parsed) {
+			continue
+		}
+		if used >= budget {
+			resp.NextCursor = recentCursor{id: id, ts: req.StartNs}.encode()
+			return resp, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		start := req.StartNs
+		if len(req.Cursor) > 0 && id == cur.id {
+			start = max(start, cur.ts)
+		}
+		es, err := st.Read(localstore.Key{Tenant: req.Tenant, ID: id}, w.counts, start, req.EndNs)
+		if err != nil {
+			return nil, fmt.Errorf("local store: %w", err)
+		}
+		if len(es) == 0 {
+			continue
+		}
+		es = chunk.SortDedup(es)
+		rs := &corepb.RecentStream{Id: uint64(id), Labels: pl.canon}
+		for i, e := range es {
+			size := len(e.Line) + 16
+			// cut the page before an entry that does not fit, but never inside a timestamp and never before the first entry
+			if used > 0 && used+size > budget && (i == 0 || e.Ts != es[i-1].Ts) {
+				if i > 0 {
+					resp.Streams = append(resp.Streams, rs)
+				}
+				resp.NextCursor = recentCursor{id: id, ts: e.Ts}.encode()
+				return resp, nil
+			}
+			rs.Entries = append(rs.Entries, &corepb.RecentEntry{Ts: e.Ts, Line: e.Line})
+			used += size
+		}
+		resp.Streams = append(resp.Streams, rs)
+	}
+	return resp, nil
+}
+
+// Query returns every local line that QueryRecent would, in all its pages, with the streams ordered by their labels. It is
+// for callers that hold the worker itself.
+func (w *IngesterWorker) Query(ctx context.Context, tenant string, ms []*corepb.Matcher, startNs, endNs int64) ([]StreamResult, error) {
+	byID := map[ids.StreamID]*StreamResult{}
+	var order []ids.StreamID
+	req := &corepb.QueryRecentRequest{Tenant: tenant, Matchers: ms, StartNs: startNs, EndNs: endNs}
+	for {
+		resp, err := w.QueryRecent(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		for _, rs := range resp.Streams {
+			r := byID[ids.StreamID(rs.Id)]
+			if r == nil {
+				r = &StreamResult{Labels: rs.Labels, ID: ids.StreamID(rs.Id)}
+				byID[r.ID] = r
+				order = append(order, r.ID)
+			}
+			for _, e := range rs.Entries {
+				r.Entries = append(r.Entries, chunk.Entry{Ts: e.Ts, Line: e.Line})
+			}
+		}
+		if len(resp.NextCursor) == 0 {
+			break
+		}
+		req.Cursor = resp.NextCursor
+	}
+	out := make([]StreamResult, 0, len(order))
+	for _, id := range order {
+		out = append(out, *byID[id])
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Labels < out[j].Labels })
+	return out, nil
+}
+
+// LocalSlices reports how many slices are held locally, for tests and metrics.
+func (w *IngesterWorker) LocalSlices() int {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return len(w.slices)
+}
+
+// ---------------------------------------------------------------- flush
+
+// FlushOnce closes the runs that are over on the core's clock, flushes the runs that are closed, and then tells the core how far the
+// slices are flushed. A run is the lines of one stream that the local store has cut by the rules of the replicated state (the
+// localstore package), so it is cut the same on every replica and into the same chunks. A batch of closed runs is flushed like this:
+// the progress of its streams is read from the core, and the runs that another replica or an earlier leader flushed already are
+// dropped; the lines of the others are cut into chunks, the chunks are uploaded and the Indexer is told about them; the core is told
+// the progress of the streams (AdvanceStreams); and only then does the worker count the runs as flushed. A failure leaves the runs
+// as they were, and the next call does the work again: chunk keys come from content, an object that is up is not put again, and
+// AddChunks and AdvanceStreams are idempotent, so doing it twice changes nothing, and neither does a second replica doing it. It
+// returns how many runs it flushed.
+func (w *IngesterWorker) FlushOnce(ctx context.Context) (int, error) {
+	w.flushMu.Lock()
+	defer w.flushMu.Unlock()
+	st, err := w.localStore()
+	if err != nil {
+		return 0, err
+	}
+	w.mu.RLock()
+	clock, listed, nHeld := w.clock, w.listed, w.nHeld
+	w.mu.RUnlock()
+	st.CloseExpired(clock, func(end int64) bool {
+		// the slices adopted before the end of the run are all there is of it, because the clock is past it, and this replica must
+		// hold all of them: they are the first nHeld of the listed ones if the first slice adopted at or after the end is past them
+		i := sort.Search(len(listed), func(i int) bool { return listed[i].adoptedAt >= end })
+		return i <= nHeld
+	})
+	n := 0
+	var first error
+	for {
+		k, more, err := w.flushBatch(ctx, st, clock)
+		n += k
+		if err != nil {
+			first = err
+			break
+		}
+		if !more {
+			break
+		}
+	}
+	if err := w.finalizeThrough(ctx, st); err != nil && first == nil {
+		first = err
+	}
+	return n, first
+}
+
+// flushBatch flushes the first FlushBatch of the runs that are closed, in order of (tenant, stream, first slice), and says whether
+// there may be more. The order matters: the batch holds a prefix of the closed runs of each stream, so the progress that is recorded
+// for a stream is the end of a run that every run of the stream before it is flushed (or flushed by someone else) up to, never a
+// place beyond a run that is not.
+func (w *IngesterWorker) flushBatch(ctx context.Context, st *localstore.Store, clock int64) (n int, more bool, err error) {
+	runs := st.Closed(w.cfg.FlushBatch)
+	if len(runs) == 0 {
+		return 0, false, nil
+	}
+	more = len(runs) >= w.cfg.FlushBatch
+	// The streams of the batch, with the progress that the core holds for them: the runs of a stream that end at or before it were
+	// flushed, by an earlier leader or by another replica, and the store drops them.
+	var keys []localstore.Key
+	read := map[localstore.Key]struct{}{}
+	for _, r := range runs {
+		if _, ok := read[r.Key]; !ok {
+			read[r.Key] = struct{}{}
+			keys = append(keys, r.Key)
+		}
+	}
+	floors, err := w.streamFloors(ctx, keys)
+	if err != nil {
+		return 0, false, err
+	}
+	for i, k := range keys {
+		st.Advance(k, floors[i], clock)
+	}
+	// What is left of the batch: the runs that are closed still, of the streams whose progress was read. The next runs, past the
+	// batch, are taken by the next call, with their own progress: dropping runs makes room for runs of streams not read yet, and
+	// those must not be flushed on a number that is older than the flush.
+	left := st.Closed(w.cfg.FlushBatch)
+	for i, r := range left {
+		if _, ok := read[r.Key]; !ok {
+			left = left[:i]
+			break
+		}
+	}
+	n, err = w.flushRuns(ctx, st, left, clock)
+	return n, more && err == nil, err
+}
+
+// Unflushed says whether the local store holds a run that is not flushed yet, open or closed.
+func (w *IngesterWorker) Unflushed() bool {
+	st, err := w.localStore()
+	return err == nil && st.Unflushed()
+}
+
+// putConcurrency bounds the chunk uploads of one flush.
+const putConcurrency = 16
+
+// chunkLimitFactor times ChunkTargetBytes is the size at which a flush cuts a run into several chunks. A run is cut to the size of one
+// chunk before it gets there (the local store measures it), so this only applies to a run that one record overshot by far.
+const chunkLimitFactor = 4
+
+// uploader puts objects with a bounded number of requests at a time. The flush builds a chunk, hands it over and goes on, so
+// memory holds one stream and the uploads in flight, not the whole flush. The first failure stops everything.
+type uploader struct {
+	bucket objstore.Bucket
+	ctx    context.Context
+	cancel context.CancelFunc
+	sem    chan struct{}
+	wg     sync.WaitGroup
+	once   sync.Once
+	first  error
+}
+
+func newUploader(ctx context.Context, bucket objstore.Bucket) *uploader {
+	ctx, cancel := context.WithCancel(ctx)
+	return &uploader{bucket: bucket, ctx: ctx, cancel: cancel, sem: make(chan struct{}, putConcurrency)}
+}
+
+// put starts uploading an object, waiting for a free slot first. It returns the first failure so far, if any.
+func (u *uploader) put(key string, data []byte) error {
+	select {
+	case u.sem <- struct{}{}:
+	case <-u.ctx.Done():
+		return u.wait()
+	}
+	u.wg.Add(1)
+	go func() {
+		defer u.wg.Done()
+		defer func() { <-u.sem }()
+		// the key comes from the content, so an object that is there is the one to put: a replica that flushes what another did, or
+		// the same replica after a failure, does not pay for the PUT again
+		if n, err := u.bucket.Size(u.ctx, key); err == nil && n == int64(len(data)) {
+			return
+		}
+		if err := u.bucket.Put(u.ctx, key, data); err != nil {
+			u.once.Do(func() { u.first = fmt.Errorf("put %s: %w", key, err); u.cancel() })
+		}
+	}()
+	return nil
+}
+
+// wait returns when every upload has finished, with the first failure, if any.
+func (u *uploader) wait() error {
+	u.wg.Wait()
+	defer u.cancel()
+	if u.first != nil {
+		return u.first
+	}
+	return u.ctx.Err()
+}
+
+// unit is a (tenant, window): where the Indexer keeps the chunks.
+type unit struct {
+	tenant string
+	window int64
+}
+
+// flushedStream is the chunks of one stream in one unit.
+type flushedStream struct {
+	id     uint64
+	labels string
+	chunks []*corepb.ChunkRef
+}
+
+// flushRuns flushes the given runs, in the order Closed gives them. It reads the lines of each run from the disk, one run at a time,
+// cuts them into chunks (one window at a time, because a chunk never crosses a window) and starts the uploads. When every chunk is up
+// it tells the Indexer, and when the Indexer knows them it tells the core how far each stream is flushed (AdvanceStreams), and only
+// when the core has it does it count the runs as flushed: a slice can be finalized once its runs are counted, and a replica that
+// starts after that must find the progress of every run that reaches into the slices it lists. A failure at any step counts nothing.
+// clock is the core's clock as this flush saw it.
+func (w *IngesterWorker) flushRuns(ctx context.Context, st *localstore.Store, runs []localstore.Run, clock int64) (int, error) {
+	var done []localstore.Run
+	units := map[unit][]flushedStream{}
+	up := newUploader(ctx, w.cfg.Bucket)
+	fail := func(err error) (int, error) {
+		_ = up.wait() // chunks that are up and registered nowhere are orphans, and a repeated flush writes them again
+		return 0, err
+	}
+	for _, r := range runs {
+		es, err := st.ReadRun(r)
+		if err != nil {
+			return fail(fmt.Errorf("local store: %w", err))
+		}
+		if len(es) == 0 {
+			// nothing to write, but the run is flushed like any other: its progress is recorded, and only then is it counted
+			done = append(done, r)
+			continue
+		}
+		w.mu.RLock()
+		pl, ok := w.labels[labelKey{r.Key.Tenant, r.Key.ID}]
+		w.mu.RUnlock()
+		if !ok {
+			return fail(fmt.Errorf("labels of stream %d are not resolved", r.Key.ID))
+		}
+		byWindow := map[int64][]chunk.Entry{}
+		for _, e := range es {
+			win := ids.WindowOfNanos(e.Ts)
+			byWindow[win] = append(byWindow[win], e)
+		}
+		windows := make([]int64, 0, len(byWindow))
+		for win := range byWindow {
+			windows = append(windows, win)
+		}
+		sort.Slice(windows, func(i, j int) bool { return windows[i] < windows[j] })
+		for _, win := range windows {
+			cs, err := chunk.Build(byWindow[win], int(chunkLimitFactor*w.cfg.ChunkTargetBytes))
+			if err != nil {
+				return fail(err)
+			}
+			fs := flushedStream{id: uint64(r.Key.ID), labels: pl.canon}
+			for i := range cs {
+				ref := cs[i].Ref()
+				fs.chunks = append(fs.chunks, ref)
+				if err := up.put(chunk.Key(r.Key.Tenant, r.Key.ID, ref), cs[i].Data); err != nil {
+					return fail(err)
+				}
+			}
+			u := unit{r.Key.Tenant, win}
+			units[u] = append(units[u], fs)
+		}
+		done = append(done, r)
+	}
+	if err := up.wait(); err != nil {
+		return 0, err
+	}
+	order := make([]unit, 0, len(units))
+	for u := range units {
+		order = append(order, u)
+	}
+	sort.Slice(order, func(i, j int) bool {
+		if order[i].tenant != order[j].tenant {
+			return order[i].tenant < order[j].tenant
+		}
+		return order[i].window < order[j].window
+	})
+	for _, u := range order {
+		if err := w.register(ctx, u, units[u]); err != nil {
+			return 0, err
+		}
+	}
+	if err := w.recordProgress(ctx, done); err != nil {
+		return 0, err
+	}
+	for _, r := range done {
+		st.MarkFlushed(r, clock)
+	}
+	return len(done), nil
+}
+
+// recordProgress tells the core how far the streams of the runs are flushed: for each stream the last slice of the last of its runs,
+// in requests of at most MaxBatch streams. The runs of a stream are the first closed runs of it, in order, or runs that some replica
+// has flushed before them, so its last run ends a place where every record before it is flushed. If a request fails the error is
+// returned, and the caller counts nothing as flushed: the requests that went through are idempotent, and the next flush reads them
+// back as the progress of the streams and drops those runs.
+func (w *IngesterWorker) recordProgress(ctx context.Context, done []localstore.Run) error {
+	var streams []*corepb.StreamThrough
+	at := map[localstore.Key]int{}
+	for _, r := range done {
+		i, ok := at[r.Key]
+		if !ok {
+			i = len(streams)
+			at[r.Key] = i
+			streams = append(streams, &corepb.StreamThrough{Tenant: r.Key.Tenant, Id: uint64(r.Key.ID)})
+		}
+		streams[i].Through = max(streams[i].Through, r.Last)
+	}
+	for len(streams) > 0 {
+		n := min(len(streams), corepb.MaxBatch)
+		if _, err := w.core().AdvanceStreams(ctx, &corepb.AdvanceStreamsRequest{Streams: streams[:n]}, w.cfg.Shard.ID); err != nil {
+			return fmt.Errorf("advance streams: %w", err)
+		}
+		streams = streams[n:]
+	}
+	return nil
+}
+
+// register tells the Indexer about chunks that are in the object store: the streams the unit does not know yet, with their
+// labels, and then the chunks. Every step is idempotent.
+func (w *IngesterWorker) register(ctx context.Context, u unit, streams []flushedStream) error {
+	ux := &corepb.UnitRef{Tenant: u.tenant, Window: u.window, Bucket: 0, Key: uint32(sharding.ByUnit(u.tenant, u.window, 0))}
+
+	// the streams the unit lacks, with their labels, asking about at most MaxObjectStreams IDs at a time
+	var defs []*corepb.StreamDef
+	for lo := 0; lo < len(streams); lo += corepb.MaxObjectStreams {
+		part := streams[lo:min(lo+corepb.MaxObjectStreams, len(streams))]
+		ids64 := make([]uint64, len(part))
+		for i, fs := range part {
+			ids64[i] = fs.id
+		}
+		kr, err := w.cfg.Indexer.KnownStreams(ctx, &corepb.KnownStreamsRequest{Unit: ux, Ids: ids64})
+		if err != nil {
+			return err
+		}
+		for i, known := range kr.Known {
+			if !known {
+				defs = append(defs, &corepb.StreamDef{Id: part[i].id, Labels: part[i].labels})
+			}
+		}
+	}
+	// in batches that fit an update: at most MaxBatch streams and about 512 KiB of labels
+	for len(defs) > 0 {
+		n, size := 0, 0
+		for n < len(defs) && n < corepb.MaxBatch && size < 512<<10 {
+			size += len(defs[n].Labels) + 16
+			n++
+		}
+		if _, err := w.cfg.Indexer.AddStreams(ctx, &corepb.AddStreamsRequest{Unit: ux, Streams: defs[:n]}); err != nil {
+			return err
+		}
+		defs = defs[n:]
+	}
+
+	// the chunks, at most MaxBatch of them per update
+	req := &corepb.AddChunksRequest{Unit: ux}
+	count := 0
+	send := func() error {
+		if count == 0 {
+			return nil
+		}
+		if _, err := w.cfg.Indexer.AddChunks(ctx, req); err != nil {
+			return err
+		}
+		req, count = &corepb.AddChunksRequest{Unit: ux}, 0
+		return nil
+	}
+	for _, fs := range streams {
+		for rest := fs.chunks; len(rest) > 0; {
+			n := min(len(rest), corepb.MaxBatch-count)
+			req.Streams = append(req.Streams, &corepb.StreamChunks{Id: fs.id, Chunks: rest[:n]})
+			count += n
+			rest = rest[n:]
+			if count == corepb.MaxBatch {
+				if err := send(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return send()
+}
+
+// finalizeStep bounds how many slices one FinalizeThrough call finalizes, so a large backlog is not one huge transaction.
+const finalizeStep = 2000
+
+// finalizeThrough tells the core how far the slices are flushed: every slice up to the highest sequence number such that all
+// the slices up to it are downloaded by this replica, and no stream has a line from them that was not flushed (a run that is open or
+// closed and not flushed has one). A slice therefore waits for the stream that has held lines of it the longest, and the core, which
+// holds no stream, needs one number. The runs that are counted as flushed have their progress in the core already (flushRuns), so
+// a replica that starts from the slices left finds where each stream stands.
+func (w *IngesterWorker) finalizeThrough(ctx context.Context, st *localstore.Store) error {
+	// The prefix of the listed slices that this replica holds. A slice enters the held ones after all its lines are in the store,
+	// and the sync runs at the same time as this, so the held slices have to be read before the store: whatever the store says
+	// next about runs that are not flushed includes the runs of every slice in the prefix. The other way round, a slice that was
+	// downloaded in between would look like one with nothing unflushed, and it would be finalized with its lines not flushed. (The
+	// download seeds a stream and appends its lines before the slice is counted held, so the runs of the held slices are in the store.)
+	w.mu.RLock()
+	held := make([]uint64, w.nHeld)
+	for i := range held {
+		held[i] = w.listed[i].seq
+	}
+	w.mu.RUnlock()
+	// ... and below the first record of the oldest run that is not flushed
+	var limit uint64
+	if len(held) > 0 {
+		limit = st.FinalizableThrough(held[len(held)-1])
+	}
+	var due []uint64
+	for _, seq := range held {
+		if seq > limit {
+			break
+		}
+		if seq > w.finalized {
+			due = append(due, seq)
+		}
+	}
+	for len(due) > 0 {
+		step := min(len(due), finalizeStep)
+		reach := due[step-1]
+		if _, err := w.core().FinalizeThrough(ctx, &corepb.FinalizeThroughRequest{Seq: reach}, w.cfg.Shard.ID); err != nil {
+			return fmt.Errorf("finalize slices: %w", err)
+		}
+		w.finalized = reach
+		due = due[step:]
+	}
+	return nil
+}
+
+// GCOnce asks the core to purge the finalized slices that are older than the retain period.
+func (w *IngesterWorker) GCOnce(ctx context.Context) error {
+	_, err := w.core().RunGC(ctx, &corepb.RunGCRequest{RetainNanos: int64(w.cfg.LocalRetain)}, w.cfg.Shard.ID)
+	return err
+}

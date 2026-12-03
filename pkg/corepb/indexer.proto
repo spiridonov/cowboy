@@ -1,0 +1,125 @@
+syntax = "proto3";
+
+option go_package = "github.com/spiridonov/cowboy/pkg/corepb";
+package com.spiridonov.cowboy.corepb;
+
+import "pkg/corepb/common.proto";
+
+// The Indexer core: for each unit (tenant, window, bucket) the streams seen, their label
+// postings and the chunks that hold their data. A stream is identified by its IdService
+// ID. See DESIGN.md, 5.6.
+
+// ---------------------------------------------------------------- requests and responses
+
+message StreamDef {
+  uint64 id = 1;
+  string labels = 2;
+}
+
+// KnownStreams says which of the IDs the unit has. The flush worker fetches labels from the
+// IdService only for the others.
+message KnownStreamsRequest {
+  UnitRef unit = 1;
+  repeated uint64 ids = 2;
+}
+
+message KnownStreamsResponse {
+  repeated bool known = 1;
+}
+
+// AddStreams makes the unit know streams. Idempotent: a stream the unit has already is left as
+// it is. The flush worker sends the streams KnownStreams did not find, in batches that fit an
+// update.
+message AddStreamsRequest {
+  UnitRef unit = 1;
+  repeated StreamDef streams = 2;
+}
+
+message AddStreamsResponse {
+  // How many streams were new to the unit.
+  int32 added = 1;
+}
+
+// ChunkRef locates one classic chunk of a stream: a Loki chunk with the lines of a single stream, stored as
+// one object. Its key is built from the tenant, the stream ID and these fields, so a reference needs no path.
+message ChunkRef {
+  // Timestamps of the first and the last line, in Unix nanoseconds, both included.
+  int64 from = 1;
+  int64 through = 2;
+  int64 entries = 3;
+  // Bytes of the chunk object.
+  int64 size = 4;
+  // CRC-32C of the chunk bytes. Part of the chunk's identity and of its object key.
+  uint32 checksum = 5;
+}
+
+// StreamChunks is the chunks of one stream.
+message StreamChunks {
+  uint64 id = 1;
+  repeated ChunkRef chunks = 2;
+}
+
+// AddChunks registers chunks. Every stream must be known to the unit already. Idempotent: a chunk
+// with the same stream, from and checksum is registered once.
+message AddChunksRequest {
+  UnitRef unit = 1;
+  repeated StreamChunks streams = 2;
+}
+
+message AddChunksResponse {
+  // How many chunks were new to the unit.
+  int32 added = 1;
+}
+
+// SelectChunks returns, for each stream of the unit that matches the selector, the chunks that
+// overlap [start_ns, end_ns], oldest first. The answer comes in pages: a page ends after the stream
+// that brings it to `limit` chunks, so the chunks of a stream are never split across pages, and the
+// cursor of the next page is in the response.
+message SelectChunksRequest {
+  UnitRef unit = 1;
+  repeated Matcher matchers = 2;
+  int64 start_ns = 3;
+  int64 end_ns = 4;
+  // About how many chunks a page holds; zero means 10000.
+  int32 limit = 5;
+  // Empty for the first page, else the next_cursor of the previous one.
+  bytes cursor = 6;
+}
+
+message SelectedStream {
+  uint64 id = 1;
+  string labels = 2;
+  repeated ChunkRef chunks = 3;
+}
+
+message SelectChunksResponse {
+  repeated SelectedStream streams = 1;
+  // Empty on the last page.
+  bytes next_cursor = 2;
+}
+
+// ---------------------------------------------------------------- table rows of the Indexer core
+
+message UnitMeta {
+  uint32 next_ordinal = 1;
+  // The unit's shard key, kept so a restore can tell whether this shard owns the unit.
+  uint32 key = 2;
+}
+
+// IndexedStream is a stream of a unit; its ordinal is in the row key.
+message IndexedStream {
+  uint64 id = 1;
+  string labels = 2;
+}
+
+message Bitmap {
+  bytes data = 1;
+}
+
+// IndexedChunk is a chunk of a stream of a unit; the stream's ordinal, the chunk's from and its
+// checksum are in the row key.
+message IndexedChunk {
+  int64 through = 1;
+  int64 entries = 2;
+  int64 size = 3;
+}
