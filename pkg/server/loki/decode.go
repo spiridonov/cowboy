@@ -26,10 +26,24 @@ type pushBody struct {
 	} `json:"streams"`
 }
 
-// decodePush reads a Loki JSON push body, which may be gzipped.
+// decodePush reads a push in either of the two formats that Loki clients send: Loki's native one, a protobuf PushRequest in one block
+// of snappy (promtail, Alloy and the canary send it, as does anything that sets Content-Type to application/x-protobuf or
+// Content-Encoding to snappy), or JSON, which may be gzipped. Anything else is JSON, so a push with no Content-Type, from curl for
+// one, is read as JSON; Loki reads it as protobuf.
 func decodePush(w http.ResponseWriter, r *http.Request) ([]distributor.Stream, error) {
-	var body io.Reader = http.MaxBytesReader(w, r.Body, maxPushBody)
-	if r.Header.Get("Content-Encoding") == "gzip" {
+	body := http.MaxBytesReader(w, r.Body, maxPushBody)
+	if isProtobufPush(r) {
+		if enc := r.Header.Get("Content-Encoding"); enc != "" && enc != "snappy" {
+			return nil, fmt.Errorf("Content-Encoding %q is not supported for a protobuf push, which is snappy", enc)
+		}
+		return decodeProtobufPush(body, r.ContentLength)
+	}
+	return decodeJSONPush(body, r.Header.Get("Content-Encoding") == "gzip")
+}
+
+// decodeJSONPush reads a Loki JSON push body, which may be gzipped.
+func decodeJSONPush(body io.Reader, gzipped bool) ([]distributor.Stream, error) {
+	if gzipped {
 		gz, err := gzip.NewReader(body)
 		if err != nil {
 			return nil, fmt.Errorf("bad gzip body: %w", err)

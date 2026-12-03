@@ -1,5 +1,5 @@
-// Package loki is the HTTP front end with Loki's wire format: JSON push and
-// query_range. It decodes and validates a request, hands it to the Handler, and encodes
+// Package loki is the HTTP front end with Loki's wire format: push, in JSON or in
+// protobuf with snappy, and query_range. It decodes and validates a request, hands it to the Handler, and encodes
 // the answer; all structural validation lives in validators.go.
 package loki
 

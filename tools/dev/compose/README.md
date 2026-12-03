@@ -66,9 +66,14 @@ Things to know before you read the numbers:
 * Reads are off (`READ_RATE=0`) because a query costs the gateway several times what a push does: it asks every Ingester shard for its
   recent lines, then the chunks, and merges them. A run with queries is no longer a measure of ingestion. To check the data, query
   after the run has ended (`smoke.sh` does, on a cluster nobody is loading).
-* The gateway takes JSON push bodies only, so `load.js` sets the share of protobuf requests to 0 (xk6-loki sends 90% by default).
-  Loki's own canary, which pushes protobuf, cannot push to it either. The gateway has `query_range` only, so the label, series and
-  instant queries of xk6-loki are not used.
+* The pushes are in Loki's native format, protobuf in snappy, which is what promtail, Alloy and the canary send (`PROTOBUF=0` makes them
+  JSON; xk6-loki sends 90% protobuf by default, `load.js` 100%). Measured on this cluster (k6 in the network, 1600 requests a second for
+  30 s, about 2.4 GB of log lines, the cluster up for all four runs): JSON puts 2.9 GB on the wire and protobuf in snappy 1.1 GB (2.6
+  times less), and the gateway spends 12.3 core-seconds per GB of lines on JSON and 5.3 on protobuf (2.3 times less; decoding alone is
+  about 7 times cheaper, `BenchmarkDecodePush`, but a push is also hashed, batched and sent to the cores). The nodes spend the same
+  on both, 19 to 25 core-seconds per GB, which varies from run to run more than it differs between the formats. The numbers below
+  were measured with JSON, as they say. The gateway has `query_range` only, so the label, series and instant queries of xk6-loki are
+  not used.
 * The number of streams is the product of the VUs (the `instance` label), 7 formats, 3 operating systems and the cardinality
   settings: 64 VUs and `APPS=1 PODS=1` make 64 x 21 = 1344. More streams cost more in the IdService, in the Ingesters (a run per stream)
   and in the number of chunks.
@@ -84,7 +89,7 @@ Things to know before you read the numbers:
   * The VM's one disk takes what three nodes write (each node stores every line of every shard it holds, about 1.3 times the raw bytes,
     plus the objects and the Raft logs: 3.5 to 5 times in all). At 120 MB/s of pushes it writes about 400 MB/s; at 150 MB/s, 530 MB/s,
     fsync p99 goes from 1 ms to 28 ms and every Raft group's commit with it. A real node has a disk of its own.
-  * The VM's CPU: k6 takes 4 to 6 of its 14 cores at 150 MB/s, the gateway 2 (a third of it decoding the JSON bodies), the nodes about 1
+  * The VM's CPU: k6 takes 4 to 6 of its 14 cores at 150 MB/s, the gateway 2 (a third of it decoding the JSON bodies, measured with JSON pushes), the nodes about 1
     each. Past about 150 MB/s the VM is at 11 to 12 busy cores and the generator cannot make more.
 * A run with `INSTANCES` unset makes streams of its own for every VU, so a short run at a high rate is mostly the IdService creating them
   (a tenant of several partitions sends one lookup and one resolve for each partition of a push on a cache miss). Set `INSTANCES=64`

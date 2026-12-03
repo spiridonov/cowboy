@@ -18,9 +18,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang/snappy"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/loki/v3/pkg/logproto"
+
 	"github.com/spiridonov/cowboy/pkg/distributor"
+	"github.com/spiridonov/cowboy/pkg/ids"
 	"github.com/spiridonov/cowboy/pkg/objstore"
 	"github.com/spiridonov/cowboy/pkg/workers"
 )
@@ -93,6 +97,41 @@ func (h *harness) push(tenant string, streams ...pushStream) *http.Response {
 	req, _ := http.NewRequest("POST", h.srv.URL+"/loki/api/v1/push", bytes.NewReader(body))
 	if tenant != "" {
 		req.Header.Set("X-Scope-OrgID", tenant)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(h.t, err)
+	return resp
+}
+
+// pushProtobuf pushes the same streams in Loki's native format: a protobuf PushRequest in a block of snappy, with the headers promtail
+// and Alloy send.
+func (h *harness) pushProtobuf(tenant string, streams ...pushStream) *http.Response {
+	h.t.Helper()
+	var req logproto.PushRequest
+	for _, s := range streams {
+		_, canon := ids.Canonical(s.Stream)
+		ls := logproto.Stream{Labels: canon}
+		for _, v := range s.Values {
+			ns, err := strconv.ParseInt(v[0], 10, 64)
+			require.NoError(h.t, err)
+			ls.Entries = append(ls.Entries, logproto.Entry{Timestamp: time.Unix(0, ns).UTC(), Line: v[1]})
+		}
+		req.Streams = append(req.Streams, ls)
+	}
+	raw, err := req.Marshal()
+	require.NoError(h.t, err)
+	return h.pushBody(tenant, snappy.Encode(nil, raw), "Content-Type", "application/x-protobuf", "Content-Encoding", "snappy")
+}
+
+// pushBody posts a body to the push endpoint, with the headers given as name and value pairs.
+func (h *harness) pushBody(tenant string, body []byte, headers ...string) *http.Response {
+	h.t.Helper()
+	req, _ := http.NewRequest("POST", h.srv.URL+"/loki/api/v1/push", bytes.NewReader(body))
+	if tenant != "" {
+		req.Header.Set("X-Scope-OrgID", tenant)
+	}
+	for i := 0; i+1 < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
 	}
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(h.t, err)
@@ -734,3 +773,49 @@ func TestStagingObjectsAreCollectedAfterFlush(t *testing.T) {
 func TestClusteredStagingObjectsAreCollectedAfterFlush(t *testing.T) {
 	runStagingObjectsAreCollectedAfterFlush(t, newClusteredHarness)
 }
+
+// A push in Loki's native format, protobuf in snappy, is stored and read back exactly as the same push in JSON: the data of one tenant
+// goes in as JSON and the same data of another as protobuf, and the two read the same, live and after the flush.
+func runProtobufPushIsTheSameAsJSON(t *testing.T, mk maker) {
+	h := mk(t, nil)
+	resp := h.pushProtobuf("proto", many(40)...)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.Equal(t, http.StatusNoContent, resp.StatusCode, string(body))
+	h.mustPush("json", many(40)...)
+
+	live := h.query("proto", `{app=~".+"}`)
+	require.Len(t, live, 40)
+	require.Equal(t, h.query("json", `{app=~".+"}`), live, "the same lines, in the same streams")
+	require.Equal(t, h.query("json", `{env="prod"} |= "error"`), h.query("proto", `{env="prod"} |= "error"`))
+
+	h.flush()
+	require.Equal(t, live, h.query("proto", `{app=~".+"}`), "and the same after the flush")
+	require.Equal(t, h.query("json", `{app=~".+"}`), h.query("proto", `{app=~".+"}`))
+
+	// a client that retried a push of the other format does not store its lines twice either
+	h.mustPush("proto", many(40)[:5]...)
+	require.Equal(t, live, h.query("proto", `{app=~".+"}`), "a retry in the other format adds nothing")
+
+	// what is wrong is a 400, whatever the format says
+	for name, tc := range map[string]struct {
+		body    []byte
+		headers []string
+	}{
+		"text said to be snappy":    {[]byte("not a push"), []string{"Content-Type", "application/x-protobuf", "Content-Encoding", "snappy"}},
+		"JSON said to be protobuf":  {[]byte(`{"streams":[]}`), []string{"Content-Type", "application/x-protobuf"}},
+		"protobuf in gzip":          {[]byte("x"), []string{"Content-Type", "application/x-protobuf", "Content-Encoding", "gzip"}},
+		"an empty body as protobuf": {nil, []string{"Content-Type", "application/x-protobuf"}},
+	} {
+		resp := h.pushBody("proto", tc.body, tc.headers...)
+		resp.Body.Close()
+		require.Equal(t, http.StatusBadRequest, resp.StatusCode, name)
+	}
+	// a stream with no labels and an entry before 1970 are refused by the Distributor, as in a JSON push
+	resp = h.pushProtobuf("proto", pushStream{Stream: map[string]string{}, Values: [][]string{{ns(1), "x"}}})
+	resp.Body.Close()
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+}
+
+func TestProtobufPush(t *testing.T)          { runProtobufPushIsTheSameAsJSON(t, newHarness) }
+func TestClusteredProtobufPush(t *testing.T) { runProtobufPushIsTheSameAsJSON(t, newClusteredHarness) }

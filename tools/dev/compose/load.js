@@ -18,6 +18,9 @@
 //               whatever the number of VUs (APPS, NAMESPACES and PODS are not used). Without it every VU makes streams of its own, so a
 //               run with more VUs creates streams all through it, and the IdService is busy creating them, which a cluster that has
 //               run for a while is not    0
+//   PROTOBUF    the share of push requests (0 to 1) in Loki's native format, protobuf in snappy, which promtail and Alloy send and the
+//               gateway takes at about 2.3 times less CPU than JSON, on 2.6 times fewer bytes; the rest are JSON, which a 0 makes
+//               all of them    1
 //   READ_RATE   queries per second, which ask for the last RANGE of the streams of one app and one format; 0 pushes only    0
 //               (a query costs the gateway several times what a push does, so reads change what a push test measures)
 //   RANGE       how far back a query looks                               5m
@@ -27,6 +30,7 @@ import { check, fail } from 'k6';
 import loki from 'k6/x/loki';
 
 const int = (name, fallback) => (__ENV[name] === undefined || __ENV[name] === '' ? fallback : parseInt(__ENV[name], 10));
+const real = (name, fallback) => (__ENV[name] === undefined || __ENV[name] === '' ? fallback : parseFloat(__ENV[name]));
 const text = (name, fallback) => (__ENV[name] === undefined || __ENV[name] === '' ? fallback : __ENV[name]);
 
 const host = text('URL', 'http://localhost:3100');
@@ -64,8 +68,8 @@ export const options = {
   summaryTrendStats: ['avg', 'min', 'med', 'p(90)', 'p(95)', 'p(99)', 'max'],
 };
 
-// The gateway reads the JSON push body only (no protobuf with snappy yet), so the ratio of protobuf requests is 0.
-const protobufRatio = 0;
+// The share of the requests in Loki's native format, protobuf in snappy, which every Loki client sends; the rest are JSON.
+const protobufRatio = real('PROTOBUF', 1);
 const cardinality = { app: int('APPS', 2), namespace: int('NAMESPACES', 1), pod: int('PODS', 2) };
 const instances = int('INSTANCES', 0);
 const pool = instances > 0

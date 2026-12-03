@@ -307,7 +307,12 @@ runs (D31):
 
 ### 5.1 Distributor
 
-* Parse Loki push and OTLP (reusing Loki's parsing), validate (line size, label limits, age), canonicalize labels.
+* Parse Loki push, validate (line size, label limits, age), canonicalize labels. A push is in one of the two formats that Loki clients
+  send: Loki's native one, a `logproto.PushRequest` in protobuf, compressed in one block of snappy (promtail, Alloy and the canary send it;
+  it is a push whose `Content-Type` is `application/x-protobuf` or whose `Content-Encoding` is `snappy`), or JSON, which may be gzipped. A
+  push that says neither is read as JSON, where Loki reads it as protobuf. The protobuf one is far cheaper to read (the gateway's CPU is
+  mostly reading pushes) and, for real logs, about 4 times smaller on the wire (the capacity model's 1.14 GB/s in for 5 GB/s of lines); the body is refused if it
+  would decode to more than 64 MiB, before anything is allocated for it. Structured metadata is dropped, in both. OTLP is not built.
 * **Resolve IDs** through a cache of `(tenant, canonical labels) -> ID`. On a miss: `IdService.LookupStreams`
   (a read; followers allowed); for streams it does not know, `ResolveStreams` (an update, where limits are enforced and
   hash collisions are resolved). A cached stream needs no IdService call. The streams of a miss are grouped by partition (5.3) and each group is one request, sent in parallel. A stream the limit refuses makes the push fail
@@ -982,12 +987,12 @@ three-node in-process Raft cluster, under the race detector):
   partition size are configuration (`--tenant-stream-limit`, `--partition-streams`).
 * Distributor with the ID cache, one registration per flush, touches and backpressure; the Ingester worker (`IngesterWorker`), one next to every Ingester replica on the nodes (`ReplicaWorkers`),
   over a local store of per-stream files (`pkg/localstore`); the core's `QueryRecent` read method and the Querier's fan-out over the shards the client lists; StagingGC (shards at once, in batches) and IdServiceGC; independent per-stream flushing that writes classic Loki chunks and tells the core how far the slices are flushed; the Indexer's chunk references; the Querier with its own evaluator, reading chunks; the Loki
-  push and `query_range` HTTP API with the tenant in `X-Scope-OrgID`.
+  push (JSON, and protobuf with snappy) and `query_range` HTTP API with the tenant in `X-Scope-OrgID`.
 
 **Not built:** dynamic stream sharding (5.9); the collectors as shard workers (they run in the gateway);
 sorted local blocks and a local label index; Loki's `logql` engine; the DataObject format; `B > 1` Indexer buckets; tenant spread
 and the classifier; per-tenant limits as replicated rows and the creation-rate cap (a tenant's limit is configuration, in the cores, the Distributors and the workers, 6); retention and
-`DropWindow`; OTLP and protobuf push; label and series APIs; S3 (a filesystem and an in-memory bucket exist); the placement of replicas and leaders by zone (the cluster builder of the tests refuses a shard with two replicas in a zone, `--zone` tells a gateway or a node its own); dropping the
+`DropWindow`; OTLP push; label and series APIs; S3 (a filesystem and an in-memory bucket exist); the placement of replicas and leaders by zone (the cluster builder of the tests refuses a shard with two replicas in a zone, `--zone` tells a gateway or a node its own); dropping the
 shard split and merge of any application exercised under load; changing the key bucket bits on a running system (the format and the marks allow it, D31).
 
 **Prototype simplifications:** the final format is the classic chunk (D19), imported from Loki (a commit of

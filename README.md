@@ -23,6 +23,10 @@ curl -s -G -H 'X-Scope-OrgID: demo' http://localhost:3100/loki/api/v1/query_rang
   --data-urlencode 'query={app="web"} |= "hello"'
 ```
 
+A push is JSON, as above (gzip is fine), or in Loki's native format, protobuf in one block of snappy, which promtail, Alloy and the canary
+send: any client that sets `Content-Type: application/x-protobuf` or `Content-Encoding: snappy` can push to it as it pushes to Loki. A push
+with no `Content-Type` is read as JSON.
+
 The query language is a stream selector plus `|=`, `!=`, `|~`, `!~` line filters.
 
 The StagingService, the index of the staging objects, is sharded by the hash of the route in an object's path (the objects of one cut of a Distributor's buffer share it). Single-node mode runs two shards

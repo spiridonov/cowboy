@@ -193,6 +193,7 @@ services:
       NAMESPACES: ${NAMESPACES:-}
       PODS: ${PODS:-}
       INSTANCES: ${INSTANCES:-}
+      PROTOBUF: ${PROTOBUF:-}
       READ_RATE: ${READ_RATE:-}
       RANGE: ${RANGE:-}
       LIMIT: ${LIMIT:-}

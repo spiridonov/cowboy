@@ -8,6 +8,7 @@ require (
 	github.com/evrblk/fenestra v0.0.0-20260724141201-56c281e924fc
 	github.com/evrblk/monstera v0.0.0-20261202171437-5c9d288aea27
 	github.com/evrblk/yellowstone-common v0.0.0-20260924200624-0aa6f4575caa
+	github.com/golang/snappy v1.0.0
 	github.com/grafana/loki/v3 v3.0.0-20261124204938-811fabe9ce16
 	github.com/klauspost/compress v1.20.4
 	github.com/planetscale/vtprotobuf v0.6.1-0.20260702190614-8ae5a48058df
@@ -53,7 +54,6 @@ require (
 	github.com/gogo/status v1.1.1 // indirect
 	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
 	github.com/golang/protobuf v1.5.4 // indirect
-	github.com/golang/snappy v1.0.0 // indirect
 	github.com/google/btree v1.1.3 // indirect
 	github.com/google/flatbuffers v25.12.19+incompatible // indirect
 	github.com/google/uuid v1.6.0 // indirect

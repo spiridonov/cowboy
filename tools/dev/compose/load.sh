@@ -13,13 +13,18 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 if [ -n "${IN_NETWORK-}" ]; then
-  exec docker compose --profile load run --rm --build k6 "$@"
+  # Only the k6 image is built here, never `run --build`: that builds the cowboy image too, and a build is never byte for byte the same
+  # (the image config holds the build time), so compose finds the running nodes and gateway on an image that is no longer the tag's and
+  # recreates them, in the middle of the test. (Nodes that are recreated come back on the Raft log of a core that has already applied it,
+  # which Monstera does not take yet.) A cowboy image that is missing is still built by `run`.
+  docker compose --profile load build k6
+  exec docker compose --profile load run --rm k6 "$@"
 fi
 
 [ -x bin/k6 ] || ./build-k6.sh
 
 settings=()
-for name in URL TENANT VUS RATE DURATION STREAMS MIN_KB MAX_KB APPS NAMESPACES PODS INSTANCES READ_RATE RANGE LIMIT; do
+for name in URL TENANT VUS RATE DURATION STREAMS MIN_KB MAX_KB APPS NAMESPACES PODS INSTANCES PROTOBUF READ_RATE RANGE LIMIT; do
   [ -z "${!name-}" ] || settings+=(-e "$name=${!name}")
 done
 exec bin/k6 run ${settings[@]+"${settings[@]}"} "$@" load.js
