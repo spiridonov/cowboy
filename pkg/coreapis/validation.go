@@ -19,6 +19,10 @@ func NewCowboyIdServiceValidatingCore(core CowboyIdServiceCoreApi) *CowboyIdServ
 	return &CowboyIdServiceValidatingCore{core: core}
 }
 
+func (v *CowboyIdServiceValidatingCore) AppliedIndex() (uint64, error) {
+	return v.core.AppliedIndex()
+}
+
 func (v *CowboyIdServiceValidatingCore) Snapshot() monstera.ApplicationCoreSnapshot {
 	return v.core.Snapshot()
 }
@@ -76,6 +80,10 @@ func NewCowboyStagingServiceValidatingCore(core CowboyStagingServiceCoreApi) *Co
 	return &CowboyStagingServiceValidatingCore{core: core}
 }
 
+func (v *CowboyStagingServiceValidatingCore) AppliedIndex() (uint64, error) {
+	return v.core.AppliedIndex()
+}
+
 func (v *CowboyStagingServiceValidatingCore) Snapshot() monstera.ApplicationCoreSnapshot {
 	return v.core.Snapshot()
 }
@@ -131,6 +139,10 @@ var _ CowboyIngesterCoreApi = &CowboyIngesterValidatingCore{}
 
 func NewCowboyIngesterValidatingCore(core CowboyIngesterCoreApi) *CowboyIngesterValidatingCore {
 	return &CowboyIngesterValidatingCore{core: core}
+}
+
+func (v *CowboyIngesterValidatingCore) AppliedIndex() (uint64, error) {
+	return v.core.AppliedIndex()
 }
 
 func (v *CowboyIngesterValidatingCore) Snapshot() monstera.ApplicationCoreSnapshot {
@@ -230,6 +242,10 @@ var _ CowboyIndexerCoreApi = &CowboyIndexerValidatingCore{}
 
 func NewCowboyIndexerValidatingCore(core CowboyIndexerCoreApi) *CowboyIndexerValidatingCore {
 	return &CowboyIndexerValidatingCore{core: core}
+}
+
+func (v *CowboyIndexerValidatingCore) AppliedIndex() (uint64, error) {
+	return v.core.AppliedIndex()
 }
 
 func (v *CowboyIndexerValidatingCore) Snapshot() monstera.ApplicationCoreSnapshot {

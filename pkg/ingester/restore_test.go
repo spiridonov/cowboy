@@ -472,7 +472,7 @@ func TestCore_RestoreMergeOfHalvesThatBothWentOn(t *testing.T) {
 
 	t.Run("the mark of a purged slice, and another object under its number in the other half, is refused", func(t *testing.T) {
 		low, _, merged := halves(t)
-		other := newCoreOn(t, low.badgerStore, []byte{0xaa, 0x00, 0x00, 0x05}, 0x80000000, full)
+		other := newCoreOn(t, low.badgerStore.Store(), []byte{0xaa, 0x00, 0x00, 0x05}, 0x80000000, full)
 		adoptOK(t, other, 100, stagedKeys(90, 0x80000000, 0x80000001))
 		finalizeThrough(t, other, 200, 1)
 		runGC(t, other, 300, 0)

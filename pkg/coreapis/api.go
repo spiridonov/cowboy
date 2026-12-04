@@ -104,6 +104,7 @@ type IndexerClientApi interface {
 	ListShards(applicationName string) ([]string, error)
 }
 type CowboyIdServiceCoreApi interface {
+	AppliedIndex() (uint64, error)
 	Snapshot() monstera.ApplicationCoreSnapshot
 	Restore(readers ...io.ReadCloser) error
 	Close()
@@ -115,6 +116,7 @@ type CowboyIdServiceCoreApi interface {
 }
 
 type CowboyStagingServiceCoreApi interface {
+	AppliedIndex() (uint64, error)
 	Snapshot() monstera.ApplicationCoreSnapshot
 	Restore(readers ...io.ReadCloser) error
 	Close()
@@ -126,6 +128,7 @@ type CowboyStagingServiceCoreApi interface {
 }
 
 type CowboyIngesterCoreApi interface {
+	AppliedIndex() (uint64, error)
 	Snapshot() monstera.ApplicationCoreSnapshot
 	Restore(readers ...io.ReadCloser) error
 	Close()
@@ -143,6 +146,7 @@ type CowboyIngesterCoreApi interface {
 }
 
 type CowboyIndexerCoreApi interface {
+	AppliedIndex() (uint64, error)
 	Snapshot() monstera.ApplicationCoreSnapshot
 	Restore(readers ...io.ReadCloser) error
 	Close()

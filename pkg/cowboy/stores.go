@@ -40,8 +40,9 @@ func (c *Config) indexerCore(s *nodestore.Store, replicaID string, lo, hi cluste
 }
 
 // ApplicationDescriptors returns the cores of a Monstera node over its store. The cores
-// keep their data in Badger, so a restarted replica keeps it; the Raft log is replayed
-// from the last snapshot.
+// keep their data in Badger, so a restarted replica keeps it. Raft replays the log from the
+// last snapshot into them, and Monstera skips the entries at or below the index each core
+// recorded with its last update (ApplicationCore.AppliedIndex, DESIGN.md M8).
 func (c *Config) ApplicationDescriptors(s *nodestore.Store) monstera.ApplicationCoreDescriptors {
 	return monstera.ApplicationCoreDescriptors{
 		IdServiceApp: {

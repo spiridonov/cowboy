@@ -52,7 +52,7 @@ const (
 // for each block it has keys to adopt in), deletable (a row in deletable only) or gone. It moves
 // on when the flushed keys of its marks cover the keys it needs, and when the collector drops it.
 type Core struct {
-	badgerStore *store.BadgerStore
+	badgerStore *honey.AppliedStore
 
 	replicaPrefix   []byte
 	shardLowerBound cluster.ShardKey
@@ -71,7 +71,7 @@ var _ coreapis.CowboyStagingServiceCoreApi = &Core{}
 // paths (sharding.ByObject), and drive the bounds-filtered portable Restore.
 func NewCore(badgerStore *store.BadgerStore, replicaPrefix []byte, shardLowerBound cluster.ShardKey, shardUpperBound cluster.ShardKey) *Core {
 	return &Core{
-		badgerStore: badgerStore,
+		badgerStore: honey.NewAppliedStore(badgerStore, replicaPrefix),
 
 		replicaPrefix:   replicaPrefix,
 		shardLowerBound: shardLowerBound,
@@ -81,6 +81,13 @@ func NewCore(badgerStore *store.BadgerStore, replicaPrefix []byte, shardLowerBou
 		marks:     newMarksTable(replicaPrefix),
 		deletable: newDeletableTable(replicaPrefix),
 	}
+}
+
+// AppliedIndex returns the Raft log index of the last update this core committed, which Monstera reads when
+// the replica starts, to skip the entries that Raft replays into a core that already holds them (DESIGN.md M8).
+// The index is written by the same Badger transaction as the update's rows (honey.AppliedStore), so it is exact.
+func (c *Core) AppliedIndex() (uint64, error) {
+	return c.badgerStore.AppliedIndex()
 }
 
 // Close releases any Core-owned resources. The underlying Badger store is shared across cores and
@@ -107,7 +114,7 @@ func (c *Core) snapshotSections() []honey.Section {
 // Snapshot returns a consistent, portable snapshot of this core's primary entities (a pinned view;
 // Write streams from it concurrently with subsequent updates).
 func (c *Core) Snapshot() monstera.ApplicationCoreSnapshot {
-	return honey.NewSnapshot(c.badgerStore, "CowboyStagingService", c.snapshotSections())
+	return honey.NewSnapshot(c.badgerStore.Store(), "CowboyStagingService", c.snapshotSections())
 }
 
 // Restore replaces this core's state with the entities from the given streams. Every row is keyed
@@ -118,7 +125,7 @@ func (c *Core) Snapshot() monstera.ApplicationCoreSnapshot {
 // rebuilt as the marks are inserted. A snapshot that contradicts itself is refused: see
 // verifyRestored for what it checks once everything is in.
 func (c *Core) Restore(readers ...io.ReadCloser) error {
-	err := honey.RestoreSnapshot(c.badgerStore, c.snapshotSections(),
+	err := honey.RestoreSnapshot(c.badgerStore.Store(), c.snapshotSections(),
 		honey.ShardRange{Lower: c.shardLowerBound, Upper: c.shardUpperBound}, readers...)
 	if err != nil {
 		return err
@@ -175,7 +182,7 @@ func (c *Core) RegisterObjects(req *coreapis.RegisterObjectsRequest, log *slog.L
 		return &coreapis.RegisterObjectsResponse{ApplicationError: err}, nil
 	}
 
-	txn := c.badgerStore.Update()
+	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
 	// look at every object before writing any: the duplicates are found, and the rest are checked
@@ -429,7 +436,7 @@ func (c *Core) ReportSlices(req *coreapis.ReportSlicesRequest, log *slog.Logger)
 	}
 	slices.Sort(paths)
 
-	txn := c.badgerStore.Update()
+	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
 	completed := int32(0)
@@ -542,7 +549,7 @@ func (c *Core) ListDeletableObjects(req *coreapis.ListDeletableObjectsRequest, l
 // makes the call safe to repeat. It does everything in one transaction; the validator bounds the
 // number of objects.
 func (c *Core) DropObjects(req *coreapis.DropObjectsRequest, log *slog.Logger) (*coreapis.DropObjectsResponse, error) {
-	txn := c.badgerStore.Update()
+	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
 	dropped := int32(0)

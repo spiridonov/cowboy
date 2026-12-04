@@ -15,8 +15,8 @@ cd "$(dirname "$0")"
 if [ -n "${IN_NETWORK-}" ]; then
   # Only the k6 image is built here, never `run --build`: that builds the cowboy image too, and a build is never byte for byte the same
   # (the image config holds the build time), so compose finds the running nodes and gateway on an image that is no longer the tag's and
-  # recreates them, in the middle of the test. (Nodes that are recreated come back on the Raft log of a core that has already applied it,
-  # which Monstera does not take yet.) A cowboy image that is missing is still built by `run`.
+  # recreates them, in the middle of the test (all three at once, so the shards have no quorum until they are back). A cowboy image that is
+  # missing is still built by `run`.
   docker compose --profile load build k6
   exec docker compose --profile load run --rm k6 "$@"
 fi

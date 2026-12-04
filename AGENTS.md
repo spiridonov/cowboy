@@ -44,6 +44,10 @@ make lint                     # run go vet, staticcheck, govulncheck
   ignores its context for more than the stop grace.
 - Core state lives in `honey` tables on Badger, under the replica prefix. Row types are protobuf messages in
   `pkg/corepb`; do not hand-write encoders.
+- A core holds its store as a `honey.AppliedStore`. An update opens its one write transaction with `c.badgerStore.Update(req.Index)`
+  and commits it once: the log index is written with the rows, and Monstera uses it (`AppliedIndex()`) to skip the log entries a
+  restarted node replays into state that already has them. Never open a write transaction for an update on `Store()`, and never
+  commit the effects of one update in two transactions. Add a new update to the list in the core's `applied_test.go`.
 
 ## Do not
 

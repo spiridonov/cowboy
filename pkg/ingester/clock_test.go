@@ -575,7 +575,7 @@ func TestCore_RestoreMergeTakesTheLargestClock(t *testing.T) {
 	for _, order := range []string{"x then y", "y then x"} {
 		t.Run(order, func(t *testing.T) {
 			x, y := build(t)
-			merged := newCoreOn(t, x.badgerStore, []byte{0xcc, 0x00, 0x00, 0x03}, 0, full)
+			merged := newCoreOn(t, x.badgerStore.Store(), []byte{0xcc, 0x00, 0x00, 0x03}, 0, full)
 			if order == "x then y" {
 				require.NoError(t, merged.Restore(snapshotReader(t, x), snapshotReader(t, y)))
 			} else {

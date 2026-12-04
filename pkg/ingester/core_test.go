@@ -293,7 +293,7 @@ func TestCore_AdoptSlices(t *testing.T) {
 
 	t.Run("the numbers are used up", func(t *testing.T) {
 		c := newCore(t)
-		txn := c.badgerStore.Update()
+		txn := c.badgerStore.Store().Update()
 		require.NoError(t, c.counters.Set(txn, &corepb.Counters{NextSeq: maxSeq}))
 		require.NoError(t, txn.Commit())
 		requireLastSeq(t, c, maxSeq-1)
@@ -1255,7 +1255,7 @@ func replayEquivalence(t *testing.T, seed int64) (stats replayStats) {
 	owed.observe(beforeRestorePoint, sliceStates(t, a))
 
 	// the copy is restored under another replica prefix, in the same store
-	b := newCoreOn(t, a.badgerStore, []byte{0x1d, 0x36, 0x00, 0x77}, 0, full)
+	b := newCoreOn(t, a.badgerStore.Store(), []byte{0x1d, 0x36, 0x00, 0x77}, 0, full)
 	states := sliceStates(t, a)
 	for _, s := range states {
 		if s.finalized {

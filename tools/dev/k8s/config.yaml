@@ -1,0 +1,37 @@
+# The settings of the cluster, read by the nodes, the gateway and the bootstrap job. The shard counts are part of the cluster's data: they
+# are read when the bootstrap job makes the cluster config, so a change to them needs `./down.sh` and `./up.sh` (a new cluster), as the
+# limits and the flush settings need a restart of the nodes and the gateway, all of them together.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cowboy-settings
+data:
+  INGESTER_SHARDS: "4"
+  STAGING_SHARDS: "2"
+  INDEXER_SHARDS: "2"
+  IDSERVICE_SHARDS: "2"
+
+  # the active-stream limits (DESIGN.md 5.3): the limit of a tenant without one of its own (0 is none), tenant=limit pairs separated by
+  # commas, and the active streams one IdService partition is for
+  MAX_STREAMS_PER_TENANT: "0"
+  TENANT_STREAM_LIMITS: ""
+  PARTITION_STREAMS: "100000"
+
+  # how long a stream's run lasts, and how long a node serves flushed lines from its disk before the chunks answer
+  FLUSH_MAX_AGE: "10s"
+  LOCAL_RETAIN: "10s"
+
+  # The object store: an S3 bucket, here the SeaweedFS of s3.yaml. For Amazon S3 or another store, take s3.yaml out of kustomization.yaml and
+  # set these (S3_ENDPOINT empty is Amazon S3; S3_INSECURE "false" is TLS; S3_REGION the bucket's) and put the keys of the store in the
+  # s3-credentials secret (README.md).
+  S3_ENDPOINT: "s3:8333"
+  S3_BUCKET: "cowboy"
+  S3_REGION: ""
+  S3_PREFIX: ""
+  S3_INSECURE: "true"
+  S3_CREATE_BUCKET: "true"
+
+  # The nodes, which the bootstrap job writes into the cluster config and the nodes and the gateway find each other by: the names of the
+  # pods of the StatefulSet in nodes.yaml and its headless service. There are three, in three zones.
+  MONSTERA_NODES: "cowboy-node-0.cowboy-nodes:9000,cowboy-node-1.cowboy-nodes:9000,cowboy-node-2.cowboy-nodes:9000"
+  NODES: "cowboy-node-0=cowboy-node-0.cowboy-nodes:9000=zone-a cowboy-node-1=cowboy-node-1.cowboy-nodes:9000=zone-b cowboy-node-2=cowboy-node-2.cowboy-nodes:9000=zone-c"

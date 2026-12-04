@@ -1,0 +1,116 @@
+# The three Monstera nodes: every core and every shard on all three, replicated over Raft, each node in a zone of its own (zone-a, -b, -c,
+# by the number of the pod; they are logical zones, not those of the cloud). The pods find each other by the names of the headless service,
+# which exist before the pods are ready: the bootstrap job reaches nodes that are not provisioned yet.
+#
+# A node can be restarted, one at a time: it replays the Raft log and skips what its cores already hold (DESIGN.md M8). There are no
+# liveness probes: a restart of a node that is only busy costs it half a minute. To start over, `./down.sh` and `./up.sh`.
+apiVersion: v1
+kind: Service
+metadata:
+  name: cowboy-nodes
+  labels: {app: cowboy-node}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: cowboy-node}
+  ports:
+    - {name: monstera, port: 9000}
+    - {name: metrics, port: 2112}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cowboy-node
+  labels: {app: cowboy-node}
+spec:
+  serviceName: cowboy-nodes
+  replicas: 3 # the cluster config has three nodes: this is not a setting
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: cowboy-node}
+  template:
+    metadata:
+      labels: {app: cowboy-node}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "2112"
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      affinity:
+        podAntiAffinity: # three nodes of the cluster on three machines, where the cluster has them
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {app: cowboy-node}
+      initContainers:
+        - name: wait-for-s3
+          image: spiridonov1/cowboy:dev
+          imagePullPolicy: Always
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              case "$S3_ENDPOINT" in
+                *:*) until nc -z "${S3_ENDPOINT%:*}" "${S3_ENDPOINT#*:}"; do echo "waiting for $S3_ENDPOINT"; sleep 2; done ;;
+              esac
+          envFrom:
+            - configMapRef: {name: cowboy-settings}
+      containers:
+        - name: node
+          image: spiridonov1/cowboy:dev
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              case "${HOSTNAME##*-}" in
+                0) zone=zone-a ;;
+                1) zone=zone-b ;;
+                2) zone=zone-c ;;
+                *) echo "the cluster config has three nodes" >&2; exit 1 ;;
+              esac
+              exec cowboy run node \
+                --data-dir=/data \
+                --monstera-listen-addr=:9000 \
+                --prometheus-listen-addr=:2112 \
+                --monstera-nodes="$MONSTERA_NODES" \
+                --zone="$zone" \
+                --object-s3-bucket="$S3_BUCKET" \
+                --object-s3-endpoint="$S3_ENDPOINT" \
+                --object-s3-region="$S3_REGION" \
+                --object-s3-prefix="$S3_PREFIX" \
+                --object-s3-insecure="$S3_INSECURE" \
+                --object-s3-create-bucket="$S3_CREATE_BUCKET" \
+                --ingester-shards="$INGESTER_SHARDS" \
+                --indexer-shards="$INDEXER_SHARDS" \
+                --max-streams-per-tenant="$MAX_STREAMS_PER_TENANT" \
+                --tenant-stream-limit="$TENANT_STREAM_LIMITS" \
+                --partition-streams="$PARTITION_STREAMS" \
+                --flush-max-age="$FLUSH_MAX_AGE" \
+                --local-retain="$LOCAL_RETAIN"
+          imagePullPolicy: Always
+          envFrom:
+            - configMapRef: {name: cowboy-settings}
+            - secretRef: {name: s3-credentials}
+          ports:
+            - {name: monstera, containerPort: 9000}
+            - {name: metrics, containerPort: 2112}
+          readinessProbe:
+            tcpSocket: {port: 9000}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: "4", memory: 4Gi}
+            limits: {memory: 12Gi} # no CPU limit: a throttled node shows as latency, not as a measure
+          volumeMounts:
+            - {name: data, mountPath: /data}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        # storageClassName: the default class of the cluster unless set here
+        resources:
+          requests: {storage: 50Gi}

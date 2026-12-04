@@ -41,8 +41,8 @@ single-node command and the gateway). Each object records its own bits, so Distr
 side; keep at least as many buckets as Ingester shards (`2^bits >= --ingester-shards`), or a shard reads whole frames (DESIGN.md D31).
 
 Other modes: `run node` (a Monstera node with the cores and the Ingester workers next to them; it needs `--monstera-nodes` to
-reach the cluster and an `--object-dir` that the gateway shares), `run gateway` (the HTTP API on a `monstera.Client`; it takes
-`--bucket-bits`), [tools/dev/compose](tools/dev/compose) for a three-node cluster in Docker Compose, with a k6 load test, and [tools/dev/debug-cluster](tools/dev/debug-cluster) for several nodes in one process. A node and a gateway read
+reach the cluster and an object store that the gateway shares: `--object-dir`, or an S3 bucket, `--object-s3-bucket` with `--object-s3-endpoint` and the credentials in the environment), `run gateway` (the HTTP API on a `monstera.Client`; it takes
+`--bucket-bits`), [tools/dev/compose](tools/dev/compose) for a three-node cluster in Docker Compose, with a k6 load test, [tools/dev/k8s](tools/dev/k8s) for the same on Kubernetes, and [tools/dev/debug-cluster](tools/dev/debug-cluster) for several nodes in one process. A node and a gateway read
 the StagingService layout from the cluster config (two shards in the debug cluster's `generate_config.sh`), not from a flag.
 
 Zones: label the nodes in the cluster config (`monstera config init --node-zone`, `config add-node --zone`, or `monstera cluster

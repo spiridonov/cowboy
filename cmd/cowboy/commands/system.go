@@ -1,6 +1,8 @@
 package commands
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"github.com/spiridonov/cowboy/pkg/chunk"
 	"github.com/spiridonov/cowboy/pkg/cowboy"
 	"github.com/spiridonov/cowboy/pkg/distributor"
+	"github.com/spiridonov/cowboy/pkg/objstore"
 	"github.com/spiridonov/cowboy/pkg/sharding"
 	"github.com/spiridonov/cowboy/pkg/workers"
 )
@@ -20,6 +23,12 @@ import (
 type systemFlags struct {
 	dataDir             string
 	objectDir           string
+	s3Bucket            string
+	s3Endpoint          string
+	s3Region            string
+	s3Prefix            string
+	s3Insecure          bool
+	s3Create            bool
 	ingesterShards      int
 	indexerShards       int
 	stagingShards       int
@@ -46,7 +55,13 @@ type systemFlags struct {
 
 func addSystemFlags(cmd *cobra.Command, f *systemFlags) {
 	cmd.PersistentFlags().StringVar(&f.dataDir, "data-dir", "./data", "Base directory for data")
-	cmd.PersistentFlags().StringVar(&f.objectDir, "object-dir", "", "Directory of the object store, which the gateway and the nodes must share (default <data-dir>/objects)")
+	cmd.PersistentFlags().StringVar(&f.objectDir, "object-dir", "", "Directory of the object store, which the gateway and the nodes must share (default <data-dir>/objects); --object-s3-bucket makes it an S3 bucket instead")
+	cmd.PersistentFlags().StringVar(&f.s3Bucket, "object-s3-bucket", "", "Keep the object store in this S3 bucket (Amazon S3, MinIO or another S3-compatible store) instead of a directory; the gateway and the nodes name the same one. The credentials are the environment's (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or MINIO_ACCESS_KEY and MINIO_SECRET_KEY), then the role of the pod or the instance")
+	cmd.PersistentFlags().StringVar(&f.s3Endpoint, "object-s3-endpoint", "", "Host or host:port of the S3 API, without a scheme (default Amazon S3); with --object-s3-bucket")
+	cmd.PersistentFlags().StringVar(&f.s3Region, "object-s3-region", "", "Region of the S3 bucket (default: found for Amazon S3, us-east-1 for other stores); with --object-s3-bucket")
+	cmd.PersistentFlags().StringVar(&f.s3Prefix, "object-s3-prefix", "", "Put this in front of every key, so that one bucket can hold more than one cluster; with --object-s3-bucket")
+	cmd.PersistentFlags().BoolVar(&f.s3Insecure, "object-s3-insecure", false, "Reach the S3 API over plain HTTP, not TLS (a MinIO inside a cluster); with --object-s3-bucket")
+	cmd.PersistentFlags().BoolVar(&f.s3Create, "object-s3-create-bucket", false, "Make the S3 bucket if it is not there (a MinIO of a dev cluster); with --object-s3-bucket")
 	cmd.PersistentFlags().IntVar(&f.ingesterShards, "ingester-shards", 4, "Number of Ingester shards (power of two, at most 4096); must match the cluster config")
 	cmd.PersistentFlags().IntVar(&f.indexerShards, "indexer-shards", 2, "Number of Indexer shards (power of two); must match the cluster config")
 	cmd.PersistentFlags().IntVar(&f.maxStreamsPerTenant, "max-streams-per-tenant", 0, "Active stream limit of a tenant that has none of its own (0 = unlimited)")
@@ -133,12 +148,48 @@ func parseTenantLimits(pairs []string) (map[string]int, error) {
 	return limits, nil
 }
 
+// checkS3 refuses the S3 flags that do not go together: a directory and a bucket both, and a setting of a bucket that is not named.
+func (f *systemFlags) checkS3() error {
+	if f.s3Bucket == "" {
+		if f.s3Endpoint != "" || f.s3Region != "" || f.s3Prefix != "" || f.s3Insecure || f.s3Create {
+			return errors.New("the --object-s3-* flags go with --object-s3-bucket, which is not set")
+		}
+		return nil
+	}
+	if f.objectDir != "" {
+		return errors.New("--object-dir and --object-s3-bucket both name an object store: set one")
+	}
+	return nil
+}
+
+// s3 connects to the S3 bucket the flags name, which is the object store then. It is nil when they name none (the directory is it).
+func (f *systemFlags) s3() (objstore.Bucket, error) {
+	if err := f.checkS3(); err != nil {
+		return nil, err
+	}
+	if f.s3Bucket == "" {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	b, err := objstore.NewS3(ctx, objstore.S3Config{Endpoint: f.s3Endpoint, Bucket: f.s3Bucket, Prefix: f.s3Prefix, Region: f.s3Region, Insecure: f.s3Insecure, Create: f.s3Create})
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
 func (f *systemFlags) config() (cowboy.Config, error) {
 	limits, err := parseTenantLimits(f.tenantStreamLimits)
 	if err != nil {
 		return cowboy.Config{}, err
 	}
+	bucket, err := f.s3()
+	if err != nil {
+		return cowboy.Config{}, err
+	}
 	return cowboy.Config{
+		Bucket:              bucket,
 		DataDir:             f.dataDir,
 		ObjectDir:           f.objectDir,
 		IngesterShards:      f.ingesterShards,

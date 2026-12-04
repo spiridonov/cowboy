@@ -594,7 +594,7 @@ func TestCore_RestoreRejectsCorruptRows(t *testing.T) {
 		addStreams(t, core, unit, streamDef(1, map[string]string{"app": "a"}), streamDef(2, map[string]string{"app": "b"}))
 		addChunk(t, core, unit, 0, 10, 1, 2)
 
-		txn := core.badgerStore.Update()
+		txn := core.badgerStore.Store().Update()
 		defer txn.Discard()
 		corrupt(txn, core, unitID(unit))
 		require.NoError(t, txn.Commit())
@@ -701,7 +701,7 @@ func TestCore_RestoreRejectsCorruptRows(t *testing.T) {
 		unit := unitRef("t", 1)
 		addStreams(t, core, unit, streamDef(1, map[string]string{"app": "a"}))
 		want := dumpRows(t, core, true)
-		txn := core.badgerStore.Update()
+		txn := core.badgerStore.Store().Update()
 		require.NoError(t, core.chunks.put(txn, unitID(unitRef("ghost", 1)), 1, 10, 5, chunk))
 		require.NoError(t, txn.Commit())
 		require.NotEmpty(t, chunkRowsOfUnit(t, core, unitRef("ghost", 1)))

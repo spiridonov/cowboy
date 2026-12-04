@@ -49,7 +49,7 @@ func replayEquivalence(t *testing.T, seed int64, tally map[string]int) {
 		tally["replay: restored with several units"]++
 	}
 
-	b := NewCore(a.badgerStore, []byte{0xbb, 0x00, 0x00, 0x02}, 0, full)
+	b := NewCore(a.badgerStore.Store(), []byte{0xbb, 0x00, 0x00, 0x02}, 0, full)
 	restoreInto(t, b, a)
 	require.Equal(t, snapshotBytes(t, a), snapshotBytes(t, b), "the restored core has the same primary rows")
 	require.Equal(t, dumpRows(t, a, true), dumpRows(t, b, true), "and the same derived rows")
@@ -62,7 +62,7 @@ func replayEquivalence(t *testing.T, seed int64, tally map[string]int) {
 	require.Equal(t, snapshotBytes(t, a), snapshotBytes(t, b), "seed %d: the same snapshot after the same requests", seed)
 
 	// and the snapshot of the continued core restores into a third one that is the same
-	c := NewCore(a.badgerStore, []byte{0xbb, 0x00, 0x00, 0x03}, 0, full)
+	c := NewCore(a.badgerStore.Store(), []byte{0xbb, 0x00, 0x00, 0x03}, 0, full)
 	restoreInto(t, c, b)
 	require.Equal(t, dumpRows(t, a, true), dumpRows(t, c, true))
 }

@@ -1,7 +1,8 @@
 // Package objstore is the object storage abstraction. The prototype ships a
-// filesystem and an in-memory implementation; S3 comes later behind the same
-// interface. Semantics follow S3: whole-object atomic puts, ranged gets, and
-// keys that are plain strings with "/" as a convention only.
+// filesystem, an in-memory and an S3 implementation (Amazon S3 or any
+// S3-compatible store) behind the same interface. Semantics follow S3:
+// whole-object atomic puts, ranged gets, and keys that are plain strings with
+// "/" as a convention only.
 package objstore
 
 import (

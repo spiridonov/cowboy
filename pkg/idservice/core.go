@@ -101,7 +101,7 @@ func (c Config) Limits() limits.Limits {
 // stream of the tenant lives away from home; the tenant's displaced counter on this shard says so (see
 // streamsTable and locate). A stream holds its slot while it is stored, active or not.
 type Core struct {
-	badgerStore *store.BadgerStore
+	badgerStore *honey.AppliedStore
 
 	replicaPrefix   []byte
 	shardLowerBound cluster.ShardKey
@@ -125,7 +125,7 @@ var _ coreapis.CowboyIdServiceCoreApi = &Core{}
 // kept if the key of its partition (sharding.ByPartition) is in the range.
 func NewCore(badgerStore *store.BadgerStore, replicaPrefix []byte, shardLowerBound cluster.ShardKey, shardUpperBound cluster.ShardKey, cfg Config) *Core {
 	c := &Core{
-		badgerStore: badgerStore,
+		badgerStore: honey.NewAppliedStore(badgerStore, replicaPrefix),
 
 		replicaPrefix:   replicaPrefix,
 		shardLowerBound: shardLowerBound,
@@ -139,6 +139,13 @@ func NewCore(badgerStore *store.BadgerStore, replicaPrefix []byte, shardLowerBou
 	// The table reads c.hash on every call, so a test that replaces it sees it everywhere.
 	c.streams = newStreamsTable(replicaPrefix, func(labels string) uint64 { return c.hash(labels) })
 	return c
+}
+
+// AppliedIndex returns the Raft log index of the last update this core committed, which Monstera reads when
+// the replica starts, to skip the entries that Raft replays into a core that already holds them (DESIGN.md M8).
+// The index is written by the same Badger transaction as the update's rows (honey.AppliedStore), so it is exact.
+func (c *Core) AppliedIndex() (uint64, error) {
+	return c.badgerStore.AppliedIndex()
 }
 
 // Close releases any Core-owned resources. The underlying Badger store is shared across
@@ -158,7 +165,7 @@ func (c *Core) snapshotSections() []honey.Section {
 // Snapshot returns a consistent, portable snapshot of this core's primary entities (a
 // pinned view; Write streams from it concurrently with subsequent updates).
 func (c *Core) Snapshot() monstera.ApplicationCoreSnapshot {
-	return honey.NewSnapshot(c.badgerStore, "CowboyIdService", c.snapshotSections())
+	return honey.NewSnapshot(c.badgerStore.Store(), "CowboyIdService", c.snapshotSections())
 }
 
 // Restore replaces this core's state with the union of the entities from the given
@@ -169,7 +176,7 @@ func (c *Core) Snapshot() monstera.ApplicationCoreSnapshot {
 // inactive and which partition it is counted in). A stream is kept if its partition's key
 // (sharding.ByPartition) is in the core's bounds, and dropped otherwise.
 func (c *Core) Restore(readers ...io.ReadCloser) error {
-	return honey.RestoreSnapshot(c.badgerStore, c.snapshotSections(),
+	return honey.RestoreSnapshot(c.badgerStore.Store(), c.snapshotSections(),
 		honey.ShardRange{Lower: c.shardLowerBound, Upper: c.shardUpperBound}, readers...)
 }
 
@@ -359,7 +366,7 @@ func (c *Core) ResolveStreams(req *coreapis.ResolveStreamsRequest, log *slog.Log
 		return &coreapis.ResolveStreamsResponse{ApplicationError: appErr}, nil
 	}
 
-	txn := c.badgerStore.Update()
+	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
 	results := make([]*corepb.StreamRegResult, len(p.Streams))
@@ -487,7 +494,7 @@ func (c *Core) GetStreams(req *coreapis.GetStreamsRequest, log *slog.Logger) (*c
 func (c *Core) TouchStreams(req *coreapis.TouchStreamsRequest, log *slog.Logger) (*coreapis.TouchStreamsResponse, error) {
 	p := req.Payload
 
-	txn := c.badgerStore.Update()
+	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
 	known := make([]bool, len(p.Streams))
@@ -561,7 +568,7 @@ func (c *Core) EvictStreams(req *coreapis.EvictStreamsRequest, log *slog.Logger)
 	}
 	evictCutoff := subSaturated(req.Now, p.EvictAfterNanos)
 
-	txn := c.badgerStore.Update()
+	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
 	// Both jobs collect first and change the tables after: a table is never modified under

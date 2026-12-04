@@ -1,0 +1,14 @@
+# `kubectl apply -n NAMESPACE -k .` (up.sh does, after it makes the namespace and the s3-credentials secret). The manifests name no
+# namespace: it is the one given to kubectl. To run another build of the images, change newTag here (build-push.sh pushes its builds
+# as :dev and as :<git sha>).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - config.yaml
+  - s3.yaml # leave it out for Amazon S3 or another store (config.yaml)
+  - nodes.yaml
+  - bootstrap.yaml
+  - gateway.yaml
+images:
+  - name: spiridonov1/cowboy
+    newTag: dev

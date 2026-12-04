@@ -546,7 +546,7 @@ func TestTables_RestoreRefusesARowTwice(t *testing.T) {
 
 		to := newCore(t)
 		table := to.snapshotSections()[i].Table
-		txn := to.badgerStore.Update()
+		txn := to.badgerStore.Store().Update()
 		kept, err := table.RestoreEntity(txn, key, value, bounds)
 		require.NoError(t, err, sec.Name)
 		require.True(t, kept, sec.Name)
@@ -636,7 +636,7 @@ func craftSnapshot(t *testing.T, tables map[string][]rawRow) []byte {
 // a snapshot of it is one that contradicts itself.
 func tamper(t *testing.T, c *Core, f func(txn *store.Txn)) {
 	t.Helper()
-	txn := c.badgerStore.Update()
+	txn := c.badgerStore.Store().Update()
 	defer txn.Discard()
 	f(txn)
 	require.NoError(t, txn.Commit())

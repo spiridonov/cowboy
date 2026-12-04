@@ -606,7 +606,7 @@ func TestCore_SelectChunks(t *testing.T) {
 		addStreams(t, core, unit, streamDef(1, map[string]string{"a": "b"}))
 		addChunk(t, core, unit, 0, 10, 1)
 
-		txn := core.badgerStore.Update()
+		txn := core.badgerStore.Store().Update()
 		require.NoError(t, core.streams.table.Delete(txn, core.streams.tablePK(unitID(unit), 1)))
 		require.NoError(t, txn.Commit())
 

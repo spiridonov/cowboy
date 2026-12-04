@@ -793,7 +793,7 @@ func TestCore_PurgedSliceKeepsItsObjectWhileAMarkIsOwed(t *testing.T) {
 		// a state that nothing makes (an object is known by one slice at a time), to see that the
 		// acknowledgement does not take what is not its slice's
 		c := newCore(t)
-		txn := c.badgerStore.Update()
+		txn := c.badgerStore.Store().Update()
 		require.NoError(t, c.reports.save(txn, &corepb.Report{Id: 2, Kind: adoptedKind, Path: "x", KeyHi: 1}))
 		require.NoError(t, c.slices.RememberPath(txn, "x", 9))
 		require.NoError(t, txn.Commit())

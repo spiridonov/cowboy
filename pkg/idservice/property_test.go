@@ -268,7 +268,7 @@ func replayEquivalence(t *testing.T, seed int64, homes int, limit int, tally map
 	}
 
 	// restore into a fresh core of the same store, under another replica prefix
-	b := newCoreOn(t, a.badgerStore, []byte{0xbb, 0x00, 0x00, 0x02}, 0, full, cfg)
+	b := newCoreOn(t, a.badgerStore.Store(), []byte{0xbb, 0x00, 0x00, 0x02}, 0, full, cfg)
 	b.hash = a.hash
 	snapshotInto(t, a, b)
 	audit(t, b)

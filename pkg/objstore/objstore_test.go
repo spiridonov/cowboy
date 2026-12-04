@@ -11,7 +11,11 @@ import (
 func buckets(t *testing.T) map[string]Bucket {
 	fsb, err := NewFS(t.TempDir())
 	require.NoError(t, err)
-	return map[string]Bucket{"memory": NewMemory(), "fs": fsb}
+	all := map[string]Bucket{"memory": NewMemory(), "fs": fsb}
+	if b := testS3(t, ""); b != nil { // only where a store is named, see testS3
+		all["s3"] = b
+	}
+	return all
 }
 
 func TestBucketContract(t *testing.T) {

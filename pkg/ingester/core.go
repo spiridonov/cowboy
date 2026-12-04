@@ -57,7 +57,7 @@ const defaultListLimit = 1000
 // rejects with an application error changes nothing, the clock included. See the package
 // comment.
 type Core struct {
-	badgerStore *store.BadgerStore
+	badgerStore *honey.AppliedStore
 
 	replicaPrefix   []byte
 	shardLowerBound cluster.ShardKey
@@ -80,7 +80,7 @@ var _ coreapis.CowboyIngesterCoreApi = &Core{}
 // and drive both the range checks of requests and the bounds-filtered portable Restore.
 func NewCore(badgerStore *store.BadgerStore, replicaPrefix []byte, shardLowerBound cluster.ShardKey, shardUpperBound cluster.ShardKey) *Core {
 	return &Core{
-		badgerStore: badgerStore,
+		badgerStore: honey.NewAppliedStore(badgerStore, replicaPrefix),
 
 		replicaPrefix:   replicaPrefix,
 		shardLowerBound: shardLowerBound,
@@ -91,6 +91,13 @@ func NewCore(badgerStore *store.BadgerStore, replicaPrefix []byte, shardLowerBou
 		reports:  newReportsTable(replicaPrefix),
 		streams:  newStreamsTable(replicaPrefix),
 	}
+}
+
+// AppliedIndex returns the Raft log index of the last update this core committed, which Monstera reads when
+// the replica starts, to skip the entries that Raft replays into a core that already holds them (DESIGN.md M8).
+// The index is written by the same Badger transaction as the update's rows (honey.AppliedStore), so it is exact.
+func (c *Core) AppliedIndex() (uint64, error) {
+	return c.badgerStore.AppliedIndex()
 }
 
 // Close releases any Core-owned resources, and stops the replica-local work attached to it. The
@@ -116,7 +123,7 @@ func (c *Core) snapshotSections() []honey.Section {
 // Snapshot returns a consistent, portable snapshot of this core's primary entities (a
 // pinned view; Write streams from it concurrently with subsequent updates).
 func (c *Core) Snapshot() monstera.ApplicationCoreSnapshot {
-	return honey.NewSnapshot(c.badgerStore, "CowboyIngester", c.snapshotSections())
+	return honey.NewSnapshot(c.badgerStore.Store(), "CowboyIngester", c.snapshotSections())
 }
 
 // Restore replaces this core's state with the union of the entities from the given
@@ -147,11 +154,11 @@ func (c *Core) Snapshot() monstera.ApplicationCoreSnapshot {
 // Q16).
 func (c *Core) Restore(readers ...io.ReadCloser) error {
 	merge := len(readers) > 1
-	if err := honey.RestoreSnapshot(c.badgerStore, c.snapshotSections(), c.bounds(), readers...); err != nil {
+	if err := honey.RestoreSnapshot(c.badgerStore.Store(), c.snapshotSections(), c.bounds(), readers...); err != nil {
 		return err
 	}
 
-	txn := c.badgerStore.Update()
+	txn := c.badgerStore.Store().Update() // not an update of the log: it records no index
 	defer txn.Discard()
 	counters, err := c.counters.Get(txn)
 	if err != nil {
@@ -236,7 +243,7 @@ func (c *Core) AdoptSlices(req *coreapis.AdoptSlicesRequest, log *slog.Logger) (
 		}
 	}
 
-	txn := c.badgerStore.Update()
+	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
 	counters, err := c.counters.Advance(txn, req.Now)
@@ -310,7 +317,7 @@ func (c *Core) AdoptSlices(req *coreapis.AdoptSlicesRequest, log *slog.Logger) (
 // prefix does not. It does so on every call, whether or not the call finalized a slice, so the rows
 // at or below the prefix are gone when it returns.
 func (c *Core) FinalizeThrough(req *coreapis.FinalizeThroughRequest, log *slog.Logger) (*coreapis.FinalizeThroughResponse, error) {
-	txn := c.badgerStore.Update()
+	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
 	counters, err := c.counters.Advance(txn, req.Now)
@@ -390,7 +397,7 @@ func (c *Core) AdvanceStreams(req *coreapis.AdvanceStreamsRequest, log *slog.Log
 		}
 	}
 
-	txn := c.badgerStore.Update()
+	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
 	counters, err := c.counters.Get(txn)
@@ -529,7 +536,7 @@ func (c *Core) ListReports(req *coreapis.ListReportsRequest, log *slog.Logger) (
 // The last mark of a slice that is purged to be acknowledged lets its object go: from then on it
 // is new again, and is adopted as a new slice if it is listed (see RunGC).
 func (c *Core) AckReports(req *coreapis.AckReportsRequest, log *slog.Logger) (*coreapis.AckReportsResponse, error) {
-	txn := c.badgerStore.Update()
+	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
 	if _, err := c.counters.Advance(txn, req.Now); err != nil {
@@ -626,7 +633,7 @@ func (c *Core) ListSlices(req *coreapis.ListSlicesRequest, log *slog.Logger) (*c
 func (c *Core) RunGC(req *coreapis.RunGCRequest, log *slog.Logger) (*coreapis.RunGCResponse, error) {
 	retain := req.Payload.RetainNanos
 
-	txn := c.badgerStore.Update()
+	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
 	counters, err := c.counters.Advance(txn, req.Now)
@@ -683,7 +690,7 @@ func (c *Core) RunGC(req *coreapis.RunGCRequest, log *slog.Logger) (*coreapis.Ru
 // is idempotent and monotone like the clock: a repeated time, or an earlier one, moves nothing.
 // The response is the clock after the call.
 func (c *Core) Tick(req *coreapis.TickRequest, log *slog.Logger) (*coreapis.TickResponse, error) {
-	txn := c.badgerStore.Update()
+	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
 	counters, err := c.counters.Advance(txn, req.Now)

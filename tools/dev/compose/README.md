@@ -6,7 +6,7 @@ A real Cowboy cluster on one machine, as separate processes that talk over gRPC 
 * three Monstera nodes, `node-1` to `node-3`, in zones `zone-a` to `zone-c`, each with a data volume of its own; every shard is
   replicated on all three (2 IdService, 2 StagingService, 4 Ingester and 2 Indexer shards by default);
 * the HTTP gateway (Distributor, Querier and the collectors) on `localhost:3100`;
-* one object store, a volume that the gateway and the nodes share (`--object-dir`; there is no S3 client yet);
+* one object store, a volume that the gateway and the nodes share (`--object-dir`; an S3 bucket works too, `--object-s3-bucket`, as in [../k8s](../k8s));
 * two one-shot services: `config` makes the cluster config once, and `bootstrap` provisions the nodes with it.
 
 ## Run
@@ -116,13 +116,13 @@ Metrics (Prometheus): gateway `localhost:2120`, nodes `localhost:2121` to `2123`
 docker compose down -v      # removes the containers and every volume: the config, the object store and the nodes' data
 ```
 
-## Known problem: do not restart a node (R25)
+## Restarting a node
 
-A node that restarts applies its whole Raft log again on top of the state its cores persisted (M8 in DESIGN.md). A core whose updates
-are not idempotent then diverges: the Ingester core of the restarted replica lists slices of staging objects that are gone, its worker
-retries them forever (`slice N: objstore: not found` in the log), and its recent reads miss data. The rest of the cluster is not
-affected, and a node that is stopped and not started again is fine. To check, look at `monstera_raft_commits_total` of the
-replicas of a restarted node: it equals the lifetime total of the others. Until M8 is done, `down -v` instead of `restart`.
+A node can be restarted (`docker compose restart node-2`) or killed (`docker kill cowboy-node-2-1`, then `docker compose start node-2`;
+this was tried with load on too). Raft replays the node's log into cores that already hold most of it, and Monstera skips the entries each core recorded as
+applied (DESIGN.md M8): `monstera_raft_replayed_updates_skipped_total` of the node's replicas counts them. Here a restarted node was
+ready again after about half a minute, and in a run of 200 pushes a second with a node killed, no push failed (a few hundred were late,
+the shards it led electing new leaders). Do it to one node at a time: with two of the three down, every shard is without a quorum.
 
 ## What it is not
 

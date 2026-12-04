@@ -98,6 +98,12 @@ Rules every core follows (see `AGENTS.md`):
   Ingester core keeps a replicated clock from it, `max(clock, req.Now)`, and everything it stamps or purges goes by that clock.
 * Rows are protobuf messages in `honey` tables under the replica prefix from `nodestore.Store`. `Snapshot` and `Restore` are
   portable: `Restore` keeps only rows inside the new shard bounds.
+* A core holds its Badger store as a `honey.AppliedStore`, and an update opens its write transaction with `req.Index`, the Raft log
+  index of its entry (`c.badgerStore.Update(req.Index)`): the index is committed with the rows, in the one transaction an update
+  makes, and `AppliedIndex()` reports it. After a restart Raft replays the log from its last snapshot into a persisted core that
+  already holds most of it, and Monstera skips the entries at or below the core's `AppliedIndex()` (DESIGN.md M8). `Snapshot` and
+  `Restore` write through to the disk (honey syncs the store). What is not an update of the log, such as the fix-up after a
+  `Restore`, uses `AppliedStore.Store()` and records nothing. `pkg/*/applied_test.go` checks that every update records its index.
 * Physical deletes are done by a worker calling `RunGC` or `EvictStreams`. The cores never do it on their own.
 * Every update a worker sends is idempotent or conditional (adoption by path, monotone `FinalizeThrough`, chunk keys from content, marks by union), because a
   leader-only worker can briefly overlap with another one.
@@ -111,10 +117,10 @@ needs no Ingester layout: the IdService requests that name a partition are route
 
 ## Run modes
 
-* `run single-node`: nonclustered stubs, one process, one Badger store, no Raft. `tools/dev/compose` runs `run node` three times and `run gateway` once in Docker Compose, over a shared object-store volume, and drives it with Loki's load generator (k6 with xk6-loki, `load.sh`, on the host or, with `IN_NETWORK=1`, as a container on the cluster's network).
+* `run single-node`: nonclustered stubs, one process, one Badger store, no Raft. `tools/dev/compose` runs `run node` three times and `run gateway` once in Docker Compose, over a shared object-store volume, and drives it with Loki's load generator (k6 with xk6-loki, `load.sh`, on the host or, with `IN_NETWORK=1`, as a container on the cluster's network). `tools/dev/k8s` runs the same on Kubernetes: a StatefulSet of three nodes, the gateway, a SeaweedFS for the S3 bucket, and the k6 load test as a Job.
 * `run node`: a Monstera node with persisted exclusive cores, serving gRPC. Each Ingester core has a worker next to it
   (`cowboy.Config.Workers()`), so a node is also a client of the cluster (`--monstera-nodes`) and needs the object store
-  (`--object-dir`).
+  (`--object-dir`, or an S3 bucket: `--object-s3-bucket`; `pkg/objstore` has a filesystem, an in-memory and an S3 `Bucket`).
 * `run gateway`: HTTP API on a `monstera.Client` with a polling config provider. The Distributor, the Querier and the two
   collectors run here; the Ingester workers run on the nodes. `--zone` gives a gateway or a node the zone of its Monstera
   client, so the reads that any replica can answer go to the replicas in that zone first (M1). The collectors are not shard

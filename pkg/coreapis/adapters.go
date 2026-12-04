@@ -67,6 +67,10 @@ func NewCowboyIdServiceCoreAdapter(nodeId string, shardId string, replicaId stri
 	return a
 }
 
+func (a *CowboyIdServiceCoreAdapter) AppliedIndex() (uint64, error) {
+	return a.cowboyIdServiceCore.AppliedIndex()
+}
+
 func (a *CowboyIdServiceCoreAdapter) Snapshot() monstera.ApplicationCoreSnapshot {
 	return a.cowboyIdServiceCore.Snapshot()
 }
@@ -79,7 +83,7 @@ func (a *CowboyIdServiceCoreAdapter) Close() {
 	a.cowboyIdServiceCore.Close()
 }
 
-func (a *CowboyIdServiceCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
+func (a *CowboyIdServiceCoreAdapter) Update(index uint64, rpcReqBytes []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
 	t1 := time.Now()
 
 	resp := &monstera.UpdateResponse{}
@@ -105,6 +109,7 @@ func (a *CowboyIdServiceCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger
 			return nil, err
 		}
 		methodResp, err := a.cowboyIdServiceCore.ResolveStreams(&ResolveStreamsRequest{
+			Index:   index,
 			Now:     rpcReq.Now,
 			Payload: &methodReq,
 		}, log)
@@ -129,6 +134,7 @@ func (a *CowboyIdServiceCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger
 			return nil, err
 		}
 		methodResp, err := a.cowboyIdServiceCore.TouchStreams(&TouchStreamsRequest{
+			Index:   index,
 			Now:     rpcReq.Now,
 			Payload: &methodReq,
 		}, log)
@@ -153,6 +159,7 @@ func (a *CowboyIdServiceCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger
 			return nil, err
 		}
 		methodResp, err := a.cowboyIdServiceCore.EvictStreams(&EvictStreamsRequest{
+			Index:   index,
 			Now:     rpcReq.Now,
 			Payload: &methodReq,
 		}, log)
@@ -290,6 +297,10 @@ func NewCowboyStagingServiceCoreAdapter(nodeId string, shardId string, replicaId
 	return a
 }
 
+func (a *CowboyStagingServiceCoreAdapter) AppliedIndex() (uint64, error) {
+	return a.cowboyStagingServiceCore.AppliedIndex()
+}
+
 func (a *CowboyStagingServiceCoreAdapter) Snapshot() monstera.ApplicationCoreSnapshot {
 	return a.cowboyStagingServiceCore.Snapshot()
 }
@@ -302,7 +313,7 @@ func (a *CowboyStagingServiceCoreAdapter) Close() {
 	a.cowboyStagingServiceCore.Close()
 }
 
-func (a *CowboyStagingServiceCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
+func (a *CowboyStagingServiceCoreAdapter) Update(index uint64, rpcReqBytes []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
 	t1 := time.Now()
 
 	resp := &monstera.UpdateResponse{}
@@ -328,6 +339,7 @@ func (a *CowboyStagingServiceCoreAdapter) Update(rpcReqBytes []byte, log *slog.L
 			return nil, err
 		}
 		methodResp, err := a.cowboyStagingServiceCore.RegisterObjects(&RegisterObjectsRequest{
+			Index:   index,
 			Now:     rpcReq.Now,
 			Payload: &methodReq,
 		}, log)
@@ -352,6 +364,7 @@ func (a *CowboyStagingServiceCoreAdapter) Update(rpcReqBytes []byte, log *slog.L
 			return nil, err
 		}
 		methodResp, err := a.cowboyStagingServiceCore.ReportSlices(&ReportSlicesRequest{
+			Index:   index,
 			Now:     rpcReq.Now,
 			Payload: &methodReq,
 		}, log)
@@ -376,6 +389,7 @@ func (a *CowboyStagingServiceCoreAdapter) Update(rpcReqBytes []byte, log *slog.L
 			return nil, err
 		}
 		methodResp, err := a.cowboyStagingServiceCore.DropObjects(&DropObjectsRequest{
+			Index:   index,
 			Now:     rpcReq.Now,
 			Payload: &methodReq,
 		}, log)
@@ -507,6 +521,10 @@ func NewCowboyIngesterCoreAdapter(nodeId string, shardId string, replicaId strin
 	return a
 }
 
+func (a *CowboyIngesterCoreAdapter) AppliedIndex() (uint64, error) {
+	return a.cowboyIngesterCore.AppliedIndex()
+}
+
 func (a *CowboyIngesterCoreAdapter) Snapshot() monstera.ApplicationCoreSnapshot {
 	return a.cowboyIngesterCore.Snapshot()
 }
@@ -519,7 +537,7 @@ func (a *CowboyIngesterCoreAdapter) Close() {
 	a.cowboyIngesterCore.Close()
 }
 
-func (a *CowboyIngesterCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
+func (a *CowboyIngesterCoreAdapter) Update(index uint64, rpcReqBytes []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
 	t1 := time.Now()
 
 	resp := &monstera.UpdateResponse{}
@@ -542,6 +560,7 @@ func (a *CowboyIngesterCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger)
 			return nil, err
 		}
 		methodResp, err := a.cowboyIngesterCore.AdoptSlices(&AdoptSlicesRequest{
+			Index:   index,
 			Now:     rpcReq.Now,
 			Payload: &methodReq,
 		}, log)
@@ -566,6 +585,7 @@ func (a *CowboyIngesterCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger)
 			return nil, err
 		}
 		methodResp, err := a.cowboyIngesterCore.RunGC(&RunGCRequest{
+			Index:   index,
 			Now:     rpcReq.Now,
 			Payload: &methodReq,
 		}, log)
@@ -590,6 +610,7 @@ func (a *CowboyIngesterCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger)
 			return nil, err
 		}
 		methodResp, err := a.cowboyIngesterCore.AckReports(&AckReportsRequest{
+			Index:   index,
 			Now:     rpcReq.Now,
 			Payload: &methodReq,
 		}, log)
@@ -614,6 +635,7 @@ func (a *CowboyIngesterCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger)
 			return nil, err
 		}
 		methodResp, err := a.cowboyIngesterCore.FinalizeThrough(&FinalizeThroughRequest{
+			Index:   index,
 			Now:     rpcReq.Now,
 			Payload: &methodReq,
 		}, log)
@@ -638,6 +660,7 @@ func (a *CowboyIngesterCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger)
 			return nil, err
 		}
 		methodResp, err := a.cowboyIngesterCore.Tick(&TickRequest{
+			Index:   index,
 			Now:     rpcReq.Now,
 			Payload: &methodReq,
 		}, log)
@@ -662,6 +685,7 @@ func (a *CowboyIngesterCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger)
 			return nil, err
 		}
 		methodResp, err := a.cowboyIngesterCore.AdvanceStreams(&AdvanceStreamsRequest{
+			Index:   index,
 			Now:     rpcReq.Now,
 			Payload: &methodReq,
 		}, log)
@@ -865,6 +889,10 @@ func NewCowboyIndexerCoreAdapter(nodeId string, shardId string, replicaId string
 	return a
 }
 
+func (a *CowboyIndexerCoreAdapter) AppliedIndex() (uint64, error) {
+	return a.cowboyIndexerCore.AppliedIndex()
+}
+
 func (a *CowboyIndexerCoreAdapter) Snapshot() monstera.ApplicationCoreSnapshot {
 	return a.cowboyIndexerCore.Snapshot()
 }
@@ -877,7 +905,7 @@ func (a *CowboyIndexerCoreAdapter) Close() {
 	a.cowboyIndexerCore.Close()
 }
 
-func (a *CowboyIndexerCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
+func (a *CowboyIndexerCoreAdapter) Update(index uint64, rpcReqBytes []byte, log *slog.Logger) (*monstera.UpdateResponse, error) {
 	t1 := time.Now()
 
 	resp := &monstera.UpdateResponse{}
@@ -903,6 +931,7 @@ func (a *CowboyIndexerCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger) 
 			return nil, err
 		}
 		methodResp, err := a.cowboyIndexerCore.AddStreams(&AddStreamsRequest{
+			Index:   index,
 			Now:     rpcReq.Now,
 			Payload: &methodReq,
 		}, log)
@@ -930,6 +959,7 @@ func (a *CowboyIndexerCoreAdapter) Update(rpcReqBytes []byte, log *slog.Logger) 
 			return nil, err
 		}
 		methodResp, err := a.cowboyIndexerCore.AddChunks(&AddChunksRequest{
+			Index:   index,
 			Now:     rpcReq.Now,
 			Payload: &methodReq,
 		}, log)

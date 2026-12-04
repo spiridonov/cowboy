@@ -54,3 +54,24 @@ func TestATenantLimitThatIsNotATenantAndANumberIsRefused(t *testing.T) {
 		require.Contains(t, err.Error(), "--tenant-stream-limit", bad)
 	}
 }
+
+// s3Of parses flags like configOf and says what the S3 flags make of them, without connecting anywhere.
+func s3Of(t *testing.T, args ...string) error {
+	t.Helper()
+	cmd := &cobra.Command{Use: "test"}
+	var f systemFlags
+	addSystemFlags(cmd, &f)
+	require.NoError(t, cmd.ParseFlags(args))
+	return f.checkS3()
+}
+
+func TestTheS3FlagsGoWithABucketAndInsteadOfTheDirectory(t *testing.T) {
+	require.NoError(t, s3Of(t), "no flags: the directory is the object store")
+	require.NoError(t, s3Of(t, "--object-dir=/objects"))
+	require.NoError(t, s3Of(t, "--object-s3-bucket=logs", "--object-s3-endpoint=minio:9000", "--object-s3-insecure", "--object-s3-create-bucket"))
+
+	require.ErrorContains(t, s3Of(t, "--object-s3-bucket=logs", "--object-dir=/objects"), "set one")
+	for _, alone := range []string{"--object-s3-endpoint=minio:9000", "--object-s3-region=eu-west-1", "--object-s3-prefix=dev/", "--object-s3-insecure", "--object-s3-create-bucket"} {
+		require.ErrorContains(t, s3Of(t, alone), "--object-s3-bucket", alone)
+	}
+}

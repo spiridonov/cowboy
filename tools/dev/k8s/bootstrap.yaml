@@ -1,0 +1,29 @@
+# Makes the cluster config (the shard counts of config.yaml, the three nodes) and provisions the nodes with it, once they listen. The
+# nodes come up unprovisioned and wait for this; bootstrapping is idempotent. The scripts are the ones compose.yaml runs.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cowboy-bootstrap
+spec:
+  backoffLimit: 4
+  template:
+    metadata:
+      labels: {app: cowboy-bootstrap}
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: bootstrap
+          image: spiridonov1/cowboy:dev
+          imagePullPolicy: Always
+          command: ["/bin/sh", "-c"]
+          args: ["/bin/sh /usr/local/bin/cluster-config.sh && /bin/sh /usr/local/bin/bootstrap.sh"]
+          envFrom:
+            - configMapRef: {name: cowboy-settings} # NODES and the shard counts
+          volumeMounts:
+            - {name: config, mountPath: /config}
+      volumes:
+        - name: config
+          emptyDir: {}

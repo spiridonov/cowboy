@@ -200,7 +200,7 @@ func TestCore_FinalizeThroughDeletesTheProgressRows(t *testing.T) {
 		slicesAdopted(t, c, 5)
 		finalizeThrough(t, c, 150, 2)
 		advance(t, c, 160, thru("t", 1, 4))
-		txn := c.badgerStore.Update()
+		txn := c.badgerStore.Store().Update()
 		defer txn.Discard()
 		_, err := c.streams.Raise(txn, "stale", 1, 2)
 		require.NoError(t, err)

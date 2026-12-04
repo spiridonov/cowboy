@@ -37,7 +37,7 @@ import (
 // the units, their streams with the ordinals, ID index and label postings, and the
 // chunks registered in them.
 type Core struct {
-	badgerStore *store.BadgerStore
+	badgerStore *honey.AppliedStore
 
 	replicaPrefix   []byte
 	shardLowerBound cluster.ShardKey
@@ -59,7 +59,7 @@ func NewCore(badgerStore *store.BadgerStore, replicaPrefix []byte, shardLowerBou
 	units := newUnitsTable(replicaPrefix)
 	streams := newStreamsTable(replicaPrefix, units)
 	return &Core{
-		badgerStore: badgerStore,
+		badgerStore: honey.NewAppliedStore(badgerStore, replicaPrefix),
 
 		replicaPrefix:   replicaPrefix,
 		shardLowerBound: shardLowerBound,
@@ -69,6 +69,13 @@ func NewCore(badgerStore *store.BadgerStore, replicaPrefix []byte, shardLowerBou
 		streams: streams,
 		chunks:  newChunksTable(replicaPrefix, units, streams),
 	}
+}
+
+// AppliedIndex returns the Raft log index of the last update this core committed, which Monstera reads when
+// the replica starts, to skip the entries that Raft replays into a core that already holds them (DESIGN.md M8).
+// The index is written by the same Badger transaction as the update's rows (honey.AppliedStore), so it is exact.
+func (c *Core) AppliedIndex() (uint64, error) {
+	return c.badgerStore.AppliedIndex()
 }
 
 // Close releases any Core-owned resources. The underlying Badger store is shared across
@@ -94,7 +101,7 @@ func (c *Core) snapshotSections() []honey.Section {
 // pinned view; Write streams from it concurrently with subsequent updates). Postings and
 // indexes are not part of it.
 func (c *Core) Snapshot() monstera.ApplicationCoreSnapshot {
-	return honey.NewSnapshot(c.badgerStore, "CowboyIndexer", c.snapshotSections())
+	return honey.NewSnapshot(c.badgerStore.Store(), "CowboyIndexer", c.snapshotSections())
 }
 
 // Restore replaces this core's state with the union of the entities from the given
@@ -102,7 +109,7 @@ func (c *Core) Snapshot() monstera.ApplicationCoreSnapshot {
 // write paths (which rebuild the ID index, the postings and all other derived rows
 // under this core's prefix). A unit is owned iff its shard key is within the bounds.
 func (c *Core) Restore(readers ...io.ReadCloser) error {
-	return honey.RestoreSnapshot(c.badgerStore, c.snapshotSections(),
+	return honey.RestoreSnapshot(c.badgerStore.Store(), c.snapshotSections(),
 		honey.ShardRange{Lower: c.shardLowerBound, Upper: c.shardUpperBound}, readers...)
 }
 
@@ -146,7 +153,7 @@ func (c *Core) AddStreams(req *coreapis.AddStreamsRequest, log *slog.Logger) (*c
 		parsed[i] = labels
 	}
 
-	txn := c.badgerStore.Update()
+	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
 	unit := unitID(p.Unit)
@@ -279,7 +286,7 @@ func (c *Core) AddChunks(req *coreapis.AddChunksRequest, log *slog.Logger) (*cor
 		}
 	}
 
-	txn := c.badgerStore.Update()
+	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
 	unit := unitID(p.Unit)
