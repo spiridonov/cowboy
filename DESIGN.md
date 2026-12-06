@@ -69,7 +69,7 @@ The two cell regimes use the same mechanisms and differ in defaults:
 | D23 | The object store is AWS S3 Standard. | assumed |
 | D24 | Windows are 12 h UTC. The Indexer indexes chunks per (tenant, window, bucket); a chunk never crosses a window. | assumed |
 | D25 | Loki is imported as a Go module from a checkout next to this repository: `chunkenc` and `logproto` for chunks now, the `logql` engine next. A fork is considered only if something must change that cannot be imported. | assumed |
-| D26 | An Ingester replica keeps the lines it downloads on local disk, one file per tenant and stream, and answers recent reads from disk, so it can hold more than fits in memory. Disk is cheaper than memory, and it lets a thin stream gather more lines before it is cut into a chunk. Thick streams are flushed often; very thick streams are sharded (5.9). | confirmed |
+| D26 | An Ingester replica keeps the lines it downloads on local disk, in segments that hold many streams (5.5), and answers recent reads from disk, so it can hold more than fits in memory. Disk is cheaper than memory, and it lets a thin stream gather more lines before it is cut into a chunk. Thick streams are flushed often; very thick streams are sharded (5.9). | confirmed |
 | D27 | The flush is a function of the replicated state. A stream's lines are cut into runs by rules that read only the slices, the times the core adopted them at, the core's clock and the stream's progress (D32); a run becomes the same chunks on every replica, whoever flushes it and whenever. A worker decides nothing from its own clock or memory, so a flush can be repeated or taken over without overlap. A staging object is released when every run that has lines in it is flushed, so it waits for its thinnest stream. | confirmed |
 | D28 | The IdService is sharded by tenant partition (5.3). A tenant has `P = clamp(pow2ceil(L / 100k), 1, 4096)` partitions, `L` being its active-stream limit; a stream is in partition `id & (P - 1)`; a request names one partition and is routed by a hash of (tenant, partition), a point, so a split of a physical shard never divides a partition. Each partition enforces its share of the limit, `L` for one partition and `ceil(1.01 L / P)` for more, on a counter of its own: a tenant of up to 100k streams has an exact limit and a larger one is within 1% of it. No counter and no request crosses shards, so throughput scales with the shards, and the outage of a shard touches only its partitions. | confirmed; 100k and 1% chosen, not measured (Q20) |
 | D29 | Recent reads are a read method of the Ingester core, `QueryRecent`. It answers from the replica-local store of the worker next to the core, not from the replicated state, so any replica of a shard, a follower included, can answer. The Querier lists the shards with the Monstera client, as the GC workers do, and needs no other topology. | confirmed |
@@ -78,7 +78,7 @@ The two cell regimes use the same mechanisms and differ in defaults:
 | D32 | A run starts at the first moment its stream is seen and ends `FlushMaxAge` later, at the end of the 12 h Indexer window, or when the chunk it makes is `ChunkTargetBytes` (D35), whichever is first: the age is the stream's own, with no grid, and a chunk never spans two Indexer units. The Ingester core keeps one number per stream, how far its runs are flushed (its progress): the place where any replica starts cutting the stream's runs and gets the same ones. | confirmed |
 | D33 | A push is acknowledged no later than it is today. Today a push takes 0.51 s on average at the reference cell, which is a Kafka produce of 0.38 s (the WarpStream agent's batch timeout of 250 ms, the client's 50 ms linger, the object-store write and the commit) and the Distributor's own work of 0.13 s, and 99.99% of pushes take less than 1 s. So the Distributor cuts its buffer every 250 ms, not every second: a push waits for the cut (half the interval on average) and for its own object to be encoded, PUT and registered, and a staging object is as big as that allows, no bigger. The number of staging objects, and with it the slice GETs and the marks, follows from the latency and not from the cost. | confirmed |
 | D34 | A Distributor can cut each buffer into several staging objects, by key range (a power of two, one by default), and write them in parallel. Each is that many times smaller, so each is written faster and the push is acknowledged sooner. It costs PUTs and deletes, and it does not cost slice GETs: an object covers a part of the key space, a shard reads the objects that overlap its range, and with at most as many objects as shards the reads of a cut are those of one whole object. The objects of a cut have one route (D30), so they are registered with one call to one StagingService shard, as one: a push depends on one shard, and is acknowledged when that call commits. | confirmed |
-| D35 | A run is closed when the chunk made of it is `ChunkTargetBytes` big, compressed (2.5 MiB by default; Loki cuts at 1.5 MiB), and not when it holds a number of raw bytes. Lines compress from 2x to 15x, so a raw cut makes chunks of any size: one that gives a chunk of the target for average lines makes chunks a third of it for lines that compress well and several times it for those that do not. The local store measures a run as it grows: its records are taken in blocks of a chunk's block size (256 KiB of record bytes), each complete block is cut into a chunk's encoding to see how big it comes out, and the records since the last block are counted at the ratio of the blocks before them. The size depends on the run's lines and nothing else, so every replica cuts the same runs (D27), and a run closed by size is one chunk of the target size, within 1%. A target above Loki's makes fewer chunks (the model, on the reference cell: 33M a day at 2.5 MiB, 39M at 1.5 MiB, 32M at 3 MiB and 29M at 5 MiB: about 24M of them are cut by age, by the window or are short-lived streams, whatever the target) for more local disk and memory (263 GB and 1.3 GB a replica at 2.5 MiB, 219 GB and 1.1 GB at 1.5 MiB), and a reader fetches a bigger object per chunk (R24). It costs one more pass of encoding over every line, on every replica (R23). | confirmed |
+| D35 | A run is closed when the chunk made of it is `ChunkTargetBytes` big, compressed (2.5 MiB by default; Loki cuts at 1.5 MiB), and not when it holds a number of raw bytes. Lines compress from 2x to 15x, so a raw cut makes chunks of any size: one that gives a chunk of the target for average lines makes chunks a third of it for lines that compress well and several times it for those that do not. The size of a run is worked out from its records, each of which counts for what its lines take in a chunk, which is the size of its body: snappy, as the chunk is, made by the Distributor (5.2). The sum depends on the run's lines and nothing else, so every replica cuts the same runs (D27), and a run closed by size is one chunk of about the target size: within a third of it for lines of a log (a record compressed on its own is a little bigger than the same lines in a block of a chunk, and the chunk adds its own index). A target above Loki's makes fewer chunks (the model, on the reference cell: 33M a day at 2.5 MiB, 39M at 1.5 MiB, 32M at 3 MiB and 29M at 5 MiB: about 24M of them are cut by age, by the window or are short-lived streams, whatever the target) for more local disk and memory (263 GB and 1.3 GB a replica at 2.5 MiB, 219 GB and 1.1 GB at 1.5 MiB), and a reader fetches a bigger object per chunk (R24). It costs no pass over the lines on a replica (R23). | confirmed |
 
 ## 2. Architecture
 
@@ -312,7 +312,7 @@ runs (D31):
   it is a push whose `Content-Type` is `application/x-protobuf` or whose `Content-Encoding` is `snappy`), or JSON, which may be gzipped. A
   push that says neither is read as JSON, where Loki reads it as protobuf. The protobuf one is far cheaper to read (the gateway's CPU is
   mostly reading pushes) and, for real logs, about 4 times smaller on the wire (the capacity model's 1.14 GB/s in for 5 GB/s of lines); the body is refused if it
-  would decode to more than 64 MiB, before anything is allocated for it. Structured metadata is dropped, in both. OTLP is not built.
+  would decode to more than 64 MiB, before anything is allocated for it. The structured metadata of an entry (Loki's push: a third element of a JSON value, `structuredMetadata` of a protobuf entry) is kept with the line: names and values, at most 128 pairs and 64 KiB a line, the names not empty (Loki's defaults). It is not part of the stream and is not indexed; it is packed into one string (package `structmeta`: sorted by name, a name once, so the same metadata is the same bytes whatever order a client sent it in, and a line without any is the empty string), which is all the Distributor, the staging object, the local store and the chunk see of it. OTLP is not built.
 * **Resolve IDs** through a cache of `(tenant, canonical labels) -> ID`. On a miss: `IdService.LookupStreams`
   (a read; followers allowed); for streams it does not know, `ResolveStreams` (an update, where limits are enforced and
   hash collisions are resolved). A cached stream needs no IdService call. The streams of a miss are grouped by partition (5.3) and each group is one request, sent in parallel. A stream the limit refuses makes the push fail
@@ -342,24 +342,33 @@ runs (D31):
 
 ### 5.2 Staging object format
 
-Requirement: a shard reads exactly its data with one range GET and decodes it without the rest of the object.
+Requirement: a shard reads exactly its data with one range GET and takes in the lines of its streams without reading them.
 
 ```
 object  := header frame*
-header  := "CPB2" bits(u8) nGroups(u32) { bucket(u16) offset(u64) length(u32) }*
-frame   := bucket(u16) rawLen(u32) compLen(u32) zstd(payload)          one per non-empty key bucket, in bucket order
-payload := tenants  streams { tenantIdx id(u64) entries[(ts delta, line)] }*
+header  := "CPB4" bits(u8) nGroups(u32) { bucket(u16) offset(u64) length(u32) }*
+frame   := bucket(u16) payloadLen(u32) payload                one per non-empty key bucket, in bucket order
+payload := tenants  streams { tenantIdx id(u64) record }*
+record  := form(u8) count(uv) plainLen(uv) bodyLen(uv) crc32c(body)(u32) body
+plain   := { tsDelta(zigzag) lineLen(uv) line [metaLen(uv) meta] }*count      body := plain, or snappy(plain) when that is smaller
 ```
 
-* Frames are self-contained, so a run of consecutive frames decodes on its own.
-* An entry carries the 8-byte stream ID and no labels. Labels live in the IdService. A stream entry that holds one line costs
-  about 29 bytes (measured on synthetic 150-byte lines: 200,000 lines take 9.8 MB in 200 streams and 15.6 MB in 200,000
-  streams, 59% more). The 8-byte ID and the first timestamp (an absolute nanosecond value) do not compress.
-* The number of entries in an object is about the number of lines in it, not the number of streams in the cell (R1, Q18).
+* **The lines are compressed once, by the Distributor, one record for each stream** (package `record`, snappy, which is also the compression of
+  the chunk the lines end up in). The frame is not compressed. Everything after the Distributor copies the record's bytes: an Ingester replica
+  keeps it as it is (5.5), and only a flush, which builds a chunk, reads the lines out of it. That is what keeps the cost of a line at the
+  replicas, of which there are three for every shard, to a copy of its bytes: the staging object of the first design was a zstd frame, which
+  every replica decompressed and compressed again to store.
+* Bit 2 of `form` says that the entries carry structured metadata (`meta`, packed, after the line; empty for a line that has none). A
+  stream whose lines have none pays nothing for it.
+* Frames are self-contained, so a run of consecutive frames reads on its own.
+* An entry carries the 8-byte stream ID and no labels. Labels live in the IdService. A stream that has one line in an object costs the 8-byte
+  ID, a tenant index and about 12 bytes of record header besides the line.
+* The number of records in an object is about the number of lines in it, not the number of streams in the cell (R1, Q18).
 * `bits` and the bucket index (offset and length of each non-empty bucket) are registered with the StagingService, so no replica
   reads the header.
-* Encoding is zstd per frame. Frames are independent, so they can be encoded in parallel; encoding is the Distributor's
-  CPU ceiling at about 200 MB/s on one core (measured, single-threaded).
+* Records are independent, so a frame is encoded in parallel with the others; the Distributor's encoding is one pass over the lines, snappy at
+  about 500 MB/s a core. The object is bigger than a zstd frame of the same lines would be (snappy makes 3x of them, zstd 5x, and a record of a
+  thin stream less than either), which the object store holds for the few minutes a staging object lives.
 
 ### 5.3 IdService (`CowboyIdService`, `pkg/idservice`)
 
@@ -440,7 +449,10 @@ State per object:
   too, so the two arriving in either order, or one of them lost, cannot leave an object that is flushed and still listed;
 * the **pending index**, a row `(block, path)` for each block of the key space (the top 6 bits: 64 blocks) in which the object
   has needed keys that are not adopted yet. A row is deleted when `adopted` covers the needed keys of its block. It is a
-  secondary index, rebuilt when a snapshot is restored.
+  secondary index, rebuilt when a snapshot is restored. Each block also has a **head**, a bound that every live row of the block is at
+  or after (a path, or "empty"), written in the transaction of the rows: a row below it lowers it, deleting the row it names moves it
+  to the next live row, and `ListPending` scans a block from its head, not from its start, because rows are deleted from wherever
+  they are and Badger keeps the tombstones, which a scan from the start would walk (R26).
 
 Methods:
 
@@ -562,21 +574,29 @@ eventually consistent: nothing makes a replica wait for every slice its core lis
 The leader's parts are idempotent or conditional, because the shard workers of two leaders may overlap for a moment (3.1). The poll load on the
 StagingService is `Ingester shards x StagingService shards / interval` regardless of the query rate (R9).
 
-**Local store.** The lines a replica downloads are not held in memory. They are written to the local filesystem, one append-only
-file per tenant and stream (`<dir>/<tenant>/<first two hex digits of the ID>/<ID>`), as one record per slice and stream. A record
-carries the sequence number of its slice, its entries as time deltas and lines, and a CRC-32C. In memory the worker keeps only the
-metadata of each slice, the parsed labels of the streams that have local data, and an index of the stream files: their sizes and
-the runs of each stream (below).
+**Local store.** What a replica downloads is the records of the staging object, the bytes the Distributor made (5.2), and it keeps them as they
+are: the number of the slice in front, and nothing read out of them. Every replica writes every line it holds (R28), and the volume of a
+node counts its writes, so the records of the thousands of streams that a slice holds are not written as they come, each to a place of its
+own (the first design did, a file for each tenant and stream, and a volume of 4,000 IOPS was the limit at 120,000 streams, R29). They wait in
+memory, a few seconds (`SealInterval`, 5 s, or `SealBytes`, 32 MiB), and are then written as one **segment**, in one write, the records of each stream
+together in a block, the blocks in order of (tenant, stream). A segment is read and never changed. The segments of a level are **merged**,
+`MergeFanIn` (8) of the oldest into one of the next level, copying a stream's blocks next to one another with no record read: a stream that has a
+line in every seal then has a few blocks for a run of an hour, not one for each of its lines, and a flush that reads the run reads a few places
+(levels 0 to 2, segments of 5 s, 40 s and 5 min of data; each byte is written once for each level). The writes of the volume are
+the segments, a few a second and tens of MB each, whatever the number of streams. In memory the store keeps the index (for each stream its
+runs, its blocks and where they are) and the parsed labels of the streams are the worker's (below).
 
 * **The store is derived.** It is cleared when the worker starts and rebuilt from the slices the core lists, by downloading them
-  again (D21). So it needs no fsync and no crash recovery: a record cut short by a crash is ignored.
+  again (D21). So it needs no fsync and no crash recovery.
 * **Which data counts.** A read says which slices count: those the worker holds, until the core has stopped listing them for the
   retain period, measured on the core's clock. A slice that does not count disappears from reads at once. The disk is given back
-  later by a compaction that removes the records that are in no run still to be flushed, once the retain period has passed on the
-  core's clock since they were flushed or since the core finalized their slices, a bounded number of files per sync. A record is
-  appended once: a slice that is downloaded again after a failure adds nothing to a stream it already reached.
+  later by a compaction that gives up the blocks whose records are all in no run still to be flushed, once the retain period has passed on the
+  core's clock since they were flushed or since the core finalized their slices, a bounded number of streams per sync; a segment that has no
+  block left is removed. A record is appended once: a slice that is downloaded again after a failure adds nothing to a stream it already reached.
+* **A record costs what its lines make in a chunk.** The size of a run (D35) is the sum of the costs of its records, a record's cost being the
+  bytes of its body, which is snappy as a chunk is, so it is worked out from the record alone, the same on every replica, and nothing is read back.
 * **Not built:** sorted local blocks and a local label index, so a recent read evaluates the matchers over the labels of every
-  stream of the tenant that has a file, and reads whole stream files.
+  stream of the tenant that has data, and reads the records of each in full.
 
 **Flush (D27, D32).** A flush is a function of the replicated state. Every replica cuts the lines of a stream into the same *runs*,
 by rules that read only the slices, the times the core adopted them at (`adopted_at`), the core's clock and the stream's progress, and
@@ -615,8 +635,8 @@ A flush cycle takes the closed runs:
  2 read the progress of the streams of the closed runs from the core, and drop the runs that another replica already flushed
  3 per closed run, in order of stream: read its records from the file, split them by window, and for each window sort and
    deduplicate them and cut them into chunks (a run closed by size is one chunk of `ChunkTargetBytes`, and is cut again only at four times that, 5.7)
- 4 start the PUT of each chunk as it is built (a bounded number at a time), unless the object is there already
- 5 when all are up, per (tenant, window): Indexer KnownStreams ▶ AddStreams (the unknown ones) ▶ AddChunks (at most 20,000 per update)
+ 4 start the PUT of each chunk as it is built (a bounded number at a time); unless the flush is the first since this worker became the leader, or the one before it failed, it does not ask whether the object is there (a HEAD for every chunk), because it cannot be
+ 5 when all are up: Indexer AddUnits, the streams the worker has not told it about with their labels and the chunks of every (tenant, window) of the cycle, one request for each Indexer shard (at most 20,000 streams and chunks and about 512 KiB per request)
  6 record the progress of the runs in the core (AdvanceStreams, for each stream the last slice of its last run), and then count the
    runs as flushed (replica-local, in the store's index)
  7 FinalizeThrough(F): F is the highest slice such that every slice up to it is downloaded by this replica and no stream has an
@@ -650,7 +670,7 @@ A flush cycle takes the closed runs:
   unflushed and the next cycle does it again. Chunks that nothing registers are orphans for the bucket's lifecycle rule to sweep.
 * **Register before drop.** A run's chunks are registered in the Indexer before it counts as flushed. Its records stay on disk and
   readable for the retain period, as defence against a reader of the Indexer that is a little behind, and are then dropped from the
-  stream files, even though their slice may still be unfinalized.
+  store (the blocks that hold only such records are given up, and a segment with none left is removed), even though their slice may still be unfinalized.
 * **The parameters are part of the plan.** `ChunkTargetBytes`, `FlushMaxAge` and the window length (12 h, D24) must be the same on every
   replica of a shard. With different values two replicas cut different runs and write overlapping chunks, which the query merge
   removes (R19).
@@ -684,6 +704,12 @@ Per unit `(tenant, window, bucket)`: the streams seen in the window, their label
   for the rest.
 * `AddStreams(unit, [(id, labels)])` (update): idempotent; a stream the unit has is left alone. Batched to fit an update
   (a flush can carry 100k new streams, about 30 MB of labels).
+* `AddUnits([(unit, [(id, labels)], [(stream ID, [chunk ref])])])` (update, sent to a shard: the flush groups its units by the shard of their keys, as the Distributor
+  groups its touches): `AddStreams` and then `AddChunks` for every unit of the request, in one commit, all or none. A flush of a few thousand runs is a few
+  commits of the shard, where one or two for each tenant it touched were more than half of all the commits of the cell. The worker defines a
+  stream with its chunks unless it has told the Indexer of it already (it remembers a few million, in the unit it told it for), so `KnownStreams` is not
+  asked on the flush path; if the Indexer says a stream is unknown (`unknown_stream`) the worker forgets what it remembers and sends the flush again with every stream
+  defined. A unit outside the shard's range refuses the whole request.
 * `AddChunks(unit, [(stream ID, [chunk ref])])` (update): a chunk ref is `(from, through, entries, size, checksum)`; the object key
   is derived from it, so no path is stored. Idempotent by (stream, from, checksum). Every stream ID must be known to the unit. At
   most 20,000 chunks per update.
@@ -925,6 +951,44 @@ What it says:
   units could save at most `1 / f`, 20% to 33%, which does not justify giving up `DropWindow` as retention.
 * **Scaling down must work.** The smallest cell is three nodes, one per AZ, with a few shards; nonclustered mode is the
   development setup.
+* **What the prototype took for profile A (measured, `tools/dev/k8s/README.md`).** 24 nodes, 24 gateways, 64 Ingester shards, 5.9 GB/s of lines pushed by 75 k6 pods: no push
+  failed, a push took 0.47 to 0.49 s on average and 1.3 to 1.5 s at p99. The nodes used 12.3 cores and 2.1 GiB each (50 cores and 8.4 GiB for each GB/s) and a gateway
+  3.5 cores and 1.0 GiB (14 cores and 4 GiB for each GB/s), a gateway took 245 MB/s where the table has 200; the load's lines compress 36 times in the local store, so a
+  volume wrote 93 MB/s (0.38 of the push rate), and real text in thin streams was measured at 1.1 (R29). About 66 cores and 12 GiB for each GB/s, 100 vCPUs and 25 GiB to provision, are
+  $3.3k a month a GB/s on c7i at list prices. The object store saw 105 staging PUTs a second (a gateway cuts every 250 ms whatever the load) and, from cuts x shards x replicas, 20,000
+  slice GETs a second: the GETs grow with the square of the rate, and at 5 GB/s cost as much as the CPU (R2). The load test's streams are 2,688 thick ones, not the 2M of the table, and
+  it has no read path: these are the costs of ingestion on the prototype, and of the stand-in store (SeaweedFS, 6.6 cores a GB/s), not a cell's.
+* **The same components in the five largest prod cells (Grafana Ops, 2026-12-05, one-day averages, per GB/s of `loki_distributor_bytes_received_total`).** The components that Cowboy
+  replaces: distributors, partition ingesters, ingest-limits (the stream limits that the IdService holds) and WarpStream (agent write, read and jobs, and the control plane).
+  CPU used 200 to 320 cores for each GB/s (the largest cell, 1.9 GB/s on average and 2.7 at its peak, 201: distributors 39, ingesters 131, limits 7, WarpStream 24), memory
+  working set 950 to 1,650 GiB, requests 360 to 970 vCPUs and 980 to 2,290 GiB, 120 to 285 pods. Cowboy's 65 cores, 12 GiB and 8 pods are 3 to 5 times less CPU and 80 to 135 times less memory;
+  at list prices (m7i on demand, the larger of the CPU requests and a quarter of the memory requests) the cells are $13k to $35k a month a GB/s against $3.7k. Not in either: the queriers (Cowboy
+  has no read path), the logline index builder and compactor (75 and 465 cores in the largest cell, which the Indexer and the DataObjects would replace), the object store (the chunks and staging objects are
+  assumed comparable) and WarpStream's own fee. The cells' ingesters also serve recent reads, and the load test's lines and streams are simpler than theirs: expect Cowboy's CPU to rise on real traffic.
+
+* **What the prototype took with realistic traffic (`tools/dev/loadgen`, `tools/dev/k8s/README.md`, "The realistic load").** The same cluster, 12 nodes and 12 gateways on volumes of 250 MB/s and
+  4,000 IOPS, with lines of nine kinds of services (a mean line of 830 B, which compresses 3.2 times with snappy), 3,702 tenants with the shares of the largest prod cell's, and 120,000 streams, thick and
+  thin. In its best window, 1.42 GB/s of lines with the volumes 98% busy, it used 106 cores for each GB/s (nodes 91, gateways 15) and 26 GiB of resident memory (nodes 19, gateways 8), against
+  65 cores and 12 GiB for the lines of the first load test (the stand-in object store is not counted in either): 1.9 to 3.0 times less CPU than the five prod cells for each GB/s of the bytes their
+  Distributors receive, or 2.4 to 3.8 times for each GB/s of lines (a fifth of those bytes are structured metadata, which the prototype drops). The volumes wrote 1.1 times the push rate
+  (the stored records are 0.29 of the plain lines, three copies of them, and the logs of Raft and Badger). It did not hold the 2 GB/s it was offered: over 30 minutes it took 0.72 GB/s on average, 1.42 in the
+  best five and 0.55 in the next ten, with 3.6% of the pushes failed (R29); at 300,000, 1M and 2M streams it took 0.3 to 0.5 GB/s before the volumes and Raft stalled. The 120,000 streams are 0.06M for each GB/s, against
+  the 1.2M of the prod cell: the stream count the volumes allow is not the cell's.
+
+* **What the prototype takes after the segment store and the records made once (`tools/dev/compose/bench.sh`, one laptop, 14 cores and 7.7 GB of Docker VM).** Three nodes
+  (two Ingester shards, one Indexer and one StagingService shard, two IdService shards) and one gateway, the realistic load with structured metadata (815 B of line and 193 B of
+  metadata on average, 3,702 tenants, 72,000 streams: the prod cell's 1.2M for each GB/s). Over a window of 210 s it took 74.9 MB/s of lines and metadata (the VM's disk is what stops it
+  there), no push failed, a push took 191 ms on average and 410 ms at p99, and the processes used **16 cores for each GB/s** received (12 on the nodes, 5 on the gateway; 20 for each GB/s of lines alone)
+  and 51 GiB of resident memory (a collection for each 2x of live data, under a limit: the live heap is a quarter of it). A run of 14.5 minutes at 68 MB/s, with no push failed, took 17.5; with the
+  flush age at an hour, so that no chunk is built in the window (what receiving and keeping the records costs), 11 (7 and 5). Two nodes stopped and started one after the other under load failed 5 pushes
+  of 269,000. The tree before this work, on the same machine and the same load without the metadata, took 22.5 MB/s at 85 cores for each GB/s (75 and 10), with the VM's disk at 16,000 writes a second
+  of 12 KiB (a write for each stream and slice) and the CPU idle: 5.2 times the cost for each GB/s of what the Distributors count, 4.3 times for each line (it carried no metadata), at 3.3 times the rate.
+  The nodes' own volumes saw 3.0 segments and 83 Raft commits a second, and 2.2 times the push rate in bytes, of which merges are 0.6 (R28). The VM's disk counted 7,700 writes a second of 35 KiB,
+  because the kernel splits the sequential writes of megabytes into pieces of 26 KiB (the idle cluster does 226 a second); a volume that counts a sequential write of up
+  to 256 KiB as one I/O (EBS) would count about 1,000 a second for the cluster (an estimate from the bytes, not a measurement). Against the five largest prod cells (201 to 323 cores for each GB/s of the bytes their Distributors receive) the
+  same CPU is 12 to 20 times less, or 10 to 16 if the cluster's cores are taken to be 1.25 times as slow as the laptop's (the same load took 106 cores for each GB/s on the cluster and 85 here, on the first design).
+  The largest part of what the nodes still spend is the flush (46% of a node's CPU in a window with flushes: building the chunks 30% and reading the runs back 14%), then the Raft apply and Badger (10-15%).
+  What is not in the figures: the object store (a directory here), the queriers, and the cost of the idle cluster, 0.36 cores of the 1.2.
 
 ### 8.1 Cardinality budget: what one more stream costs
 
@@ -986,7 +1050,7 @@ three-node in-process Raft cluster, under the race detector):
   partition in the Distributor and the Ingester worker, touches grouped by shard, and the collector walking every shard; a tenant's limit and the
   partition size are configuration (`--tenant-stream-limit`, `--partition-streams`).
 * Distributor with the ID cache, one registration per flush, touches and backpressure; the Ingester worker (`IngesterWorker`), one next to every Ingester replica on the nodes (`ReplicaWorkers`),
-  over a local store of per-stream files (`pkg/localstore`); the core's `QueryRecent` read method and the Querier's fan-out over the shards the client lists; StagingGC (shards at once, in batches) and IdServiceGC; independent per-stream flushing that writes classic Loki chunks and tells the core how far the slices are flushed; the Indexer's chunk references; the Querier with its own evaluator, reading chunks; the Loki
+  over a local store of segments that hold many streams (`pkg/localstore`); the core's `QueryRecent` read method and the Querier's fan-out over the shards the client lists; StagingGC (shards at once, in batches) and IdServiceGC; independent per-stream flushing that writes classic Loki chunks and tells the core how far the slices are flushed; the Indexer's chunk references; the Querier with its own evaluator, reading chunks; the Loki
   push (JSON, and protobuf with snappy) and `query_range` HTTP API with the tenant in `X-Scope-OrgID`.
 
 **Not built:** dynamic stream sharding (5.9); the collectors as shard workers (they run in the gateway);
@@ -1018,15 +1082,15 @@ any age; two IdService shards and two StagingService shards by default.
 * A touch of an inactive stream reactivates it even if the reported `last_seen` is old; the next `EvictStreams` demotes it again.
 * A `ResolveStreams` batch is one Badger transaction, so the Distributor chunks by label bytes (512 KiB) as well as by count.
 * `RunGC` of the Ingester core purges all finalized slices in one transaction; a large backlog needs a per-call cap.
-* The Distributor's staging encode is one core of zstd (5.2).
-* **Writing the store is slow per stream.** A slice adds one record to the file of each stream in it: measured about 90 µs per stream
-  (20,000 appends took 1.8 s; syncing the 60 MB of the sketch took 2.0 s against 0.2 s with the lines in memory). The recent read
-  of all streams and the flush are also slower (0.6 s against 0.1 s, and 0.77 s against 0.24 s). Heap fell from 462 MB to 298 MB.
-  At profile B a shard gets about 7,000 stream entries per slice and 75 slices a second, 525,000 appends a second, which is about
-  50 times what this store can write (R17).
+* The Distributor's staging encode is snappy, one pass over the lines of each stream (5.2), at about 1 GB/s a core.
+* **The cost of the store is that of a segment, not of a stream.** A slice adds one record to each stream in it, in memory, and a seal writes them all
+  in one segment every few seconds (5.5), so the writes of a volume do not grow with the number of streams: 2.8 segments a second at 72 MB/s and 72,000
+  streams (the first design wrote a file append for each stream and slice: 16,000 writes a second on the same machine at a third of the rate). What
+  it costs instead is a merge of the segments of each level, a read and a write of the bytes for each level, on the leader of the shard (1.5 to 2 times the
+  stored bytes at 90 s of flush age; more with a longer one: R28), and memory for the records of the last seal.
 * **A replica's own record of what it flushed is only in memory, and need not be durable.** The core holds the progress of every
   stream, and a restarted replica reads it and cuts the same runs from the slices the core still lists; what it did not record, it
-  flushes again to the same chunk keys at the price of reading the lines and a `HEAD` per chunk.
+  flushes again to the same chunk keys at the price of reading the lines and a `HEAD` per chunk (the first flush of a new leader, and the one after a failure, ask whether a chunk is there; the others do not).
 * **Runs end together again.** A run ends `FlushMaxAge` after its stream's first line, so the streams that were seen at the start of a
   window (most of them: they have a line every few seconds) end their runs together at the window's end, and again `FlushMaxAge`
   after it, blurred only by the gap between their lines. A shard has a burst of chunk writes and registrations then, which the worker
@@ -1035,9 +1099,8 @@ any age; two IdService shards and two StagingService shards by default.
   average). A delay of each write by a number taken from the stream ID would spread it without changing a chunk; it is not built (Q22).
 * **The oldest unflushed line holds back every newer slice.** `FinalizeThrough` takes one number, so a slice that is fully flushed
   waits for an older slice that is not. The wait is bounded by `FlushMaxAge`: no run stays open longer than that after its first record.
-* A failed download can leave records of a slice that does not count yet. They stay in the file, and a record that a stream has
-  already got is not appended again when the slice is downloaded again. A failed write is rolled back by truncating the file;
-  that path is not tested.
+* A failed download can leave records of a slice that does not count yet. They stay in the store, and a record that a stream has
+  already got is not appended again when the slice is downloaded again. A failed seal leaves its records in memory, where they wait for the next one.
 * A restarted replica downloads everything the core still lists again, because the store is cleared at start.
 * A failed flush leaves its chunks behind: chunk keys are content-derived and shared, so the flush cannot delete them (5.5). Orphans
   are left to the bucket's lifecycle rule.
@@ -1071,19 +1134,24 @@ any age; two IdService shards and two StagingService shards by default.
 | R14 | Eviction before flush: an evicted stream's labels cannot be resolved and its pairs are stuck. | The invariant of 5.3, checked at startup; the Ingester worker resolves labels when it first sees an ID, long before the deadline. |
 | R15 | Distributor cache memory. Every Distributor sees every stream, so a cache keyed by label string holds about 350 B per active stream: roughly 17 GB at 50M streams (arithmetic). | Key the cache by a 64-bit label hash and store the ID only for displaced streams (a non-displaced ID is the hash): about 13 B per stream, about 650 MB. Not built. |
 | R16 | Leader-only Indexer reads (D15) concentrate load and cross AZs. Nothing spreads the leaders over the zones, and the leader's worker (D9) puts the flush of a shard where its leader is. | Spread leaders (M1, missing); revisit with M6. |
-| R17 | Local store write amplification: one file append per stream per slice, and about one entry per line (R1), so the write rate follows the line rate: 525,000 appends/s per shard at profile B, against about 11,000/s measured with one writer, and about 1.6 times that with several (appends to different streams run at once; on a laptop's file system the time is in `open`, `write` and `close` in the kernel, which scale little; not measured on Linux). | Keep the files open between appends, which is about half of an append's time (`Close` and `OpenFile` are 48% of the profile); batch the writes: collect the decoded slices of a few seconds in memory and append once per stream (about 390k appends per 10 s at 390k streams), or write one segment file per batch of slices with a per-stream index. Reads must then include the batch that is not on disk yet. |
+| R17 | The local store gets one record for each stream in each slice, about one for each line (R1): 525,000 a second per shard at profile B. They are appended in memory (a lock, a slice append and no copy of the record: the bytes the Distributor made), so the write rate of the volume does not follow it; what does is the seal and the merges (R28). | The segments (5.5). A shard that is too slow still appends at the rate of one core, and the downloads wait for it. |
 | R18 | The leader's parts of the Ingester worker are a shard worker (D9), and a shard worker is stopped when its replica stops leading but not at once: for a moment the old leader's worker and the new one's both run, and a call of the old one that is stuck in a node that is stopping can hold it up. Nothing breaks, because every update of the parts is idempotent or conditional, and a proposal of the old leader is refused once its term is over. The worker gives up waiting for its loops after a few seconds, so a stuck call delays the stop of a node and nothing else. A replica that has just become the leader has to read the progress of its streams before it flushes, and has the lines already (D9). | Idempotent updates (5.5), the term check of Monstera's proposals, bounded stops. |
 | R19 | The flush parameters are not replicated. `ChunkTargetBytes` and `FlushMaxAge` are configuration of each worker, and replicas that have different values cut different runs and write overlapping chunks. Nothing is lost: the query merge removes the overlap, which costs storage and reads. | Roll the values out together; a later step puts them in the core, so every replica reads the same. |
 | R20 | One slice that cannot be downloaded (its object is missing or corrupt) fails the sync of every replica at that slice. No later slice is downloaded or finalized, and no run whose end is after it can close, so the shard's recent reads lose everything newer, its staging objects pile up and, past the bucket lifecycle, data is lost (R12). | Alert on sync failures and on the age of the oldest unfinalized slice. A replica that skips a slice that keeps failing must keep every run from crossing it. |
 | R21 | A wrong progress is a loss. `AdvanceStreams` moves a stream's row forward and every replica then skips the records up to it, so a row that is ahead of what was flushed hides lines from every flush, and the slices they are in can be finalized. The core checks only that it is not beyond the last slice adopted. | Only the flushing worker writes it, after the Indexer holds the chunks; a worker that names only runs it flushed is the same trust as `FinalizeThrough`. A check that the Indexer knows a chunk reaching `through` is possible and not built. |
-| R23 | Measuring a run (D35) encodes every line a second time, on every replica, and reads it back from the file: the replica's append is no longer a plain write. A benchmark of the measure (`BenchmarkEncodedSize`) gives 320 to 760 MB/s on a core of a laptop, so at the reference cell (69 MB/s of lines per replica) it is about 0.1 to 0.2 of a core, and several times that on a slower core. The read-back is from the page cache, a block that was just written. | The size of a run is a function of its records, so it could be computed once and carried with the slice instead of on every replica; or a block could be estimated more cheaply. Neither is built, and neither is needed at the prototype's rates. |
+| R23 | The size of a run (D35) is the sum of the costs of its records, not the size of its chunk: a record is compressed on its own and a chunk compresses blocks of 256 KiB, so for records of a few lines the sum is more than the chunk (a thin stream never reaches the target, and is cut by age, whatever it says), and for the records of a thick stream, which are tens of KB, within a few percent of it. Lines that compress very well in a block, and not in a record, make chunks smaller than the target. Chunks are cut about as large as the target, not exactly, which the number of chunks follows. | A check of the cost against the chunk for lines of a log is in the tests of the local store (`TestTheCostOfARecordIsNearTheSizeOfItsChunk`, within a third). The measure of the first design, which cut the lines of a run into a chunk's encoding to see how big it came out, cost 38% of a node's CPU at 2.4 GB/s of pushes; this one costs nothing on a replica. |
 | R24 | The chunks are bigger than any the reference cell has: it cuts at 1.5 MiB and has no chunk above 2.56 MB, and a run here is cut at 2.5 MiB (D35). A reader fetches and decodes a whole chunk, or at least its blocks one by one, so a selective query reads more bytes per chunk that it matches, and a chunk cache holds fewer chunks. Nothing in the prototype measures it: the model counts the writes, not the reads. | `ChunkTargetBytes` is configuration; compare the read cost of a query at 1.5 MiB and at 2.5 MiB on real data before settling it. |
+| R26 | A poll that starts at the head of a queue-like range costs time in proportion to the rows deleted there, for as long as Badger keeps their tombstones, and in a memtable that nothing writes to that is for ever. Two ranges were polled that way: the StagingService's `pending` index, which every Ingester leader read from its start on each poll, and the Ingester's slices (`ListSlices` reads the unfinalized index from its start to find the finalized prefix, and from the number the worker has seen for the slices). Measured: three nodes on Docker, 78 MB/s for 5 minutes, then nothing: the node that led the Ingester shards stayed at 47% of a core, 3.5 times its idle, flat, and its CPU profile has 59% in `marksTable.EachPending` and 31% in `ListSlices`, all of it iteration of the memtable (no function of the LSM tables is in it); six nodes in Kubernetes used 19 and 28 cores for 10 to 20 minutes with no load after 240 and 271 MB/s, against 1 core when fresh. On Badger alone a scan of a prefix with no live row takes 0.6 µs, 2 ms after 60,000 rows were written and deleted there and 18 ms after 270,000, and `Flatten` does not change it. **The pending scan is fixed** with the per-block heads of 5.4: the same run on Docker leaves the three nodes at 13%, 20% and 15% of a core (the sum 48%, from 75%, against 34% when fresh), `ListPending` is 1.6% of a profile and not 59%, and a scan after 8,000 deleted rows takes 31 µs and not 14 ms. What was left was not the slices' own tombstones but Monstera's `Txn.EachRange`, which makes its Badger iterator with `PrefetchSize` 100 and no `Prefix`: the prefetch reads 100 keys from the seek point whatever the loop does with them, so a scan of a table with a few live rows reads on into the next table and over all its tombstones (the reports of the Ingester are deleted on every acknowledgement). On Badger alone, one live row next to a table with 20,000 deleted rows costs 0.6 ms to find, 4.8 ms next to 100,000, and 0.9 µs with `Prefix` set on the iterator (turning the value prefetch off changes nothing). With that one change in a copy of Monstera (the common prefix of the two bounds as the iterator's `Prefix`), the same run on Docker has the three nodes at 23% when fresh (it was 35%) and 28 to 37% after the load (it was 48%), the push latency is 4% lower, and the profile is gRPC and syscalls, not Badger. A head for the Ingester's unfinalized slices (`FinalizedPrefix` walks that index from its start) was built and measured and did not help: 28 to 37% after the load with it and 38 to 43% without, in runs that were 23% and 32% fresh, so it is not in the tree. Not measured in Kubernetes, where the cluster after a load had 19 to 28 cores to account for. | Done in Monstera (`b5ebc87`, "prefix fix"): `EachRange` sets the iterator's `Prefix` to the longest prefix its two bounds have in common, in a forward scan, as `EachPrefix` already does; Cowboy builds on it from that commit. Its benchmark of a scan next to a table with 100,000 deleted rows: 2.9 ms before, 48 µs after. A metric of the rows a poll walks would show a range that is polled this way again. |
+| R27 | A cold cache turns many concurrent pushes into a stampede on the IdService. A push whose stream the Distributor has no ID for looks it up, and if it is unknown makes it with `ResolveStreams`, an update of the Raft group that holds the tenant's partition, which for nearly every tenant is one shard. Concurrent pushes of the same stream each did so, none of them found it in the cache before the first resolve had been applied, and the duplicates queued behind each other on a single apply path: with 6 k6 pods of 1,600 VUs (about 9,600 pushes in flight, 4 streams each) on 2 gateways, a resolve took 3.3 to 3.8 s, pushes spent 0.9 to 2.2 s of their time resolving (the cut itself took 100 to 290 ms in all), 728,481 of 729,658 resolved streams were answered "exists" against 407 created, 29% of the stream lookups missed after 150 s (45% in a run before), the cache held 1,048 entries for what are fewer streams, and the delivered rate was 126 to 192 MB/s of about 460 asked while a fresh cluster with 6 pods for 60 s took 349 MB/s. Nothing else was near a limit: the IdService leader used no CPU in the apply (0.6%), its disk answered writes in 2 ms, no replica lagged. | **Fixed in the Distributor** and measured: `resolve` keeps a flight for each stream it is finding the ID of, the first push to miss it asks the IdService and the others wait for that push and take the ID from the cache; if it fails they ask themselves (so at most one lookup and one resolve per stream per Distributor are in flight). The same run, 6 nodes and 6 pods for 150 s after a 3-minute idle: a resolve takes 316 ms (3,655 before), 0.9% of the streams miss the cache (29% and 45%), the IdService gets 307 resolves (258,341), a push spends 4 ms resolving (1.5 to 2.2 s), 356 MB/s are delivered with no push failed (126 to 192 MB/s and up to 20,454 failed). Metrics on the Distributor now show the stream cache, the IdService calls and the stages of a push and of a cut (`cowboy_distributor_*`). |
+| R28 | The volume is the limit of a node, and every replica writes every record it holds: 3 copies of the lines, and a leader writes them again for each level of merging. The first design wrote the records as they came, to a file for each stream: 3.6 times the push rate on 12 nodes at 584 MB/s, 16,000 writes a second on the compose machine at 22 MB/s. | Segments (5.5): the records are written once, in a few large writes a second (2.8 a second at 72 MB/s with 72,000 streams, 12 KiB or larger each), and the merges read and write them again for each level on the leader only: with 90 s of flush age that is 1.5 times the stored bytes, with an hour of it 2 to 3 times (levels of 5 s, 40 s and 5 min of data). The records are snappy, which makes the lines 2.3 times smaller on the generator's text, where zstd made them 3.5 to 5.5 times: the volume is 1.5 to 2 times what it was, in bytes, for a hundredth of the writes. Measured at 72 MB/s: 161 MB/s of segments (2.2 times the push rate) over three nodes. `cowboy_localstore_segment_bytes_total` shows it. |
+| R29 | The volumes of the nodes were the limit at real text and real stream counts, in writes a second: with 120,000 streams on 12 nodes of the cluster the volumes were 98% busy at 4,200 writes a second a node, and 300,000 streams or more stalled Raft and the IdService. | The segments of the local store (5.5) write few and large: the nodes' volumes see 3 segments a second a cluster and the Raft logs, whatever the number of streams. On the compose machine the same load took 66 to 72 MB/s with 72,000 streams where the first design took 22 MB/s with 27,000 and wrote 16,000 times a second. Not run again on the cluster: 300,000 and more streams are the next thing to try there. |
+| R30 | The IdService creates streams at a rate its shards allow, and nothing else. A shard commits one update at a time (about 30 ms, with the nodes idle), a commit carries about 9 creations, and so 8 shards created 2,000 streams a second (32 took the 4,900 a second they were asked for): a cell of 2M streams filled from empty takes 17 minutes on 8, and the pushes with unknown streams wait behind the creations (a resolve took 4.9 s). A Distributor that starts with an empty cache looks up every stream it sees and reports each once (Q23): 12 gateways and 2M streams are 24M reports in the first minutes. | The shards, a ramp of the traffic to a new Distributor, a seeding pass at a rate (`tools/dev/loadgen`). Group commit of the creations of many pushes is not built. |
 
 ## 12. Open questions
 
 | # | Question |
 |---|----------|
-| Q1 | **Units.** Is "5Gb/s" gigabytes or gigabits per second, and is it bytes of log content before compression (what Loki's received-bytes metric reports)? The sizing assumes uncompressed gigabytes. If it is gigabits, divide the throughput rows by 8. |
+| Q1 | **Units.** Is "5Gb/s" gigabytes or gigabits per second, and is it bytes of log content before compression (what Loki's received-bytes metric reports)? The sizing assumes uncompressed gigabytes. If it is gigabits, divide the throughput rows by 8. Measured on 2026-12-05 (`loki_distributor_bytes_received_total` of the prod cells over one day): the largest cell averages 1.9 GB/s and peaks at 2.7 GB/s (5-minute rate), so 5 GB/s is about twice its peak, and 5 Gb/s (0.6 GB/s) is a third of its average. |
 | Q2 | **Tenant size distribution.** In a mixed cell, what share of bytes do the top 10 tenants carry, and what is the median tenant's rate? Drives the spread classes (4.5) and the small-tenant tail (R3). Placeholder: most tenants well under 1 MB/s. |
 | Q3 | **Spread schedule and window offsets.** Where does the per-tenant schedule live and how do Distributors and Queriers agree on it? Default: a small Monstera app with one unit per tenant, written by the classifier and cached by readers. Also: per-tenant window offsets to flatten the boundary burst (R5)? Default: no, fixed 12 h UTC. |
 | Q4 | **Moving to DataObjects.** What triggers it (the chunk PUT cost, the Indexer's chunk references, or the Querier's chunk fan-out, section 8), and in what order: the format first, or the Loki `logql` engine over chunks first? |
@@ -1105,7 +1173,7 @@ any age; two IdService shards and two StagingService shards by default.
 | Q20 | **IdService partitions.** The design is D28 and 5.3. What is not settled: (a) the partition target (100k active streams) and the slack (1%) are chosen, not measured: measure the latency and apply time of a shard at its load (Q7), and the deviation of the busiest partition of a real large tenant. (b) A tenant's limit, and so its partition count, must be the same in the cores, the Distributors and the workers. Configuration in the prototype, with the refusal of a mismatch (5.3); replicated rows set by the classifier (Q3) later, and they must reach all three before a partition count changes. (c) The number of IdService shards is fixed when the cluster is made, like the Ingester's, until Monstera splits shards (M7); a split moves the rows of a key range and divides no partition. Default: (a) as set, (b) configuration, (c) fixed. |
 | Q21 | **Recent-read freshness across replicas.** Replicas answer with what they have, so two reads can differ, and a replica that just started answers with less. Options: a replica says it is behind when it has not downloaded every slice its core lists, and the Querier asks again, usually reaching another replica; or the Querier asks two replicas and merges. Default: neither in the prototype (eventually consistent, D12). |
 | Q22 | **Spreading the ends of runs.** A run ends `FlushMaxAge` after its stream's first line after the window boundary, so most streams end together at the boundary and again at each `FlushMaxAge` after it, blurred only by the gaps between their lines (5.5, section 10). Options, none built. (a) Delay the write of each closed run by a number taken from the stream ID (the chunk does not change, the slices are released that much later). (b) Count a stream's age from a point other than its first line after the boundary, for example a number taken from its ID; the run's end is still a function of the records. (c) Leave it to the worker's drain rate. Default: (c). |
-| Q23 | **Touch fan-in.** Every Distributor reports every stream it sees, so the IdService updates `Distributors x active streams / granularity` rows a second, whatever the number of streams that each Distributor sees only now and then. Half an hour is as far as the granularity goes (5.1); at 30 min the model has 24,000 a second at profile A, 88,000 at B and 670,000 at C. Options, none built: a stage between the Distributors and the IdService that merges the reports of one granularity, so the IdService hears of a stream once per granularity and not once per Distributor. Sharding the IdService (D28) divides the rows between shards and does not reduce them. Default: none in the prototype. |
+| Q23 | **Touch fan-in.** Every Distributor reports every stream it sees, so the IdService updates `Distributors x active streams / granularity` rows a second, whatever the number of streams that each Distributor sees only now and then. Half an hour is as far as the granularity goes (5.1); at 30 min the model has 24,000 a second at profile A, 88,000 at B and 670,000 at C. Options, none built: a stage between the Distributors and the IdService that merges the reports of one granularity, so the IdService hears of a stream once per granularity and not once per Distributor. Sharding the IdService (D28) divides the rows between shards and does not reduce them. Measured at the start of a gateway: with 2M streams and 12 gateways the first minutes were reports of every stream each gateway cached, and the IdService fell behind (R30); a ramp of the traffic let it keep up. Default: none in the prototype. |
 
 ## Appendix: verified facts
 
@@ -1128,7 +1196,7 @@ any age; two IdService shards and two StagingService shards by default.
 * **Measured in the prototype** (one process, in-memory object store, no network, so not comparable to section 8; 8 concurrent
   pushers, 20,000 streams of 10 lines each, 60 MB of 150-byte lines, 8 Ingester shards, lines on the local disk): about 300k lines/s
   (45 MB/s) through push, staging registration and ack, the same for new and for cached streams; one sync of all the data (poll, adopt,
-  download, write 20,000 stream files) in 1.9 s; a recent read of one stream in 1.9 ms and of 5,000 lines across all streams in 0.55 s;
+  download, write 20,000 streams' records) in 1.9 s (the numbers of this paragraph are those of the first design); a recent read of one stream in 1.9 ms and of 5,000 lines across all streams in 0.55 s;
   flushing all 20,000 streams, which writes 20,000 chunk objects (22.6 MB, 2.7x compression, because each chunk holds only 10 lines),
   in 0.76 s; a one-stream read from its chunk in 1.9 ms and a read across all 20,000 chunks in 1.1 s (the Querier fetches every
   selected chunk before it limits). The real binary shows a pushed line readable about 0.3 s after the push, with a 100 ms sync

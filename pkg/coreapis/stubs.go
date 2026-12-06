@@ -2342,6 +2342,56 @@ func (s *IndexerMonsteraStub) AddChunks(ctx context.Context, methodReq *corepb.A
 	return methodResp, nilifyIfEmpty(rpcResp.Error)
 }
 
+func (s *IndexerMonsteraStub) AddUnits(ctx context.Context, methodReq *corepb.AddUnitsRequest, shardId string, opts ...mrpc.CallOption) (*corepb.AddUnitsResponse, error) {
+	settings := mrpc.ApplyCallOptions(opts...)
+	now := time.Now().UnixNano()
+
+	if err := methodReq.Validate(); err != nil {
+		return nil, mrpc.NewError(mrpc.InvalidRequest, err.Error())
+	}
+
+	methodReqBytes, err := methodReq.MarshalBinary()
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
+	}
+
+	rpcReq := &mrpc.Request{
+		Data:             methodReqBytes,
+		IdempotencyToken: settings.IdempotencyToken,
+		MethodNumber:     3,
+		Now:              now,
+	}
+	rpcReqBytes, err := rpcReq.MarshalVT()
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
+	}
+
+	clientResp, err := s.monsteraClient.UpdateShard(ctx, "CowboyIndexer", shardId, rpcReqBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	rpcResp := &mrpc.Response{}
+	err = rpcResp.UnmarshalVT(clientResp.Data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+	methodResp := &corepb.AddUnitsResponse{}
+	err = methodResp.UnmarshalBinary(rpcResp.Data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+
+	if settings.ResponseMeta != nil {
+		*settings.ResponseMeta = mrpc.ResponseMeta{
+			Now:          now,
+			RaftLogIndex: clientResp.RaftLogIndex,
+		}
+	}
+
+	return methodResp, nilifyIfEmpty(rpcResp.Error)
+}
+
 func (s *IndexerMonsteraStub) ListShards(applicationName string) ([]string, error) {
 	shards, err := s.monsteraClient.ListShards(applicationName)
 	if err != nil {
@@ -2514,6 +2564,36 @@ func (s *IndexerNonclusteredStub) AddChunks(ctx context.Context, req *corepb.Add
 		*settings.ResponseMeta = mrpc.ResponseMeta{Now: now}
 	}
 	return resp.Payload, nil
+}
+
+func (s *IndexerNonclusteredStub) AddUnits(ctx context.Context, req *corepb.AddUnitsRequest, shardId string, opts ...mrpc.CallOption) (*corepb.AddUnitsResponse, error) {
+	settings := mrpc.ApplyCallOptions(opts...)
+	now := time.Now().UnixNano()
+
+	for _, adapter := range s.cowboyIndexerCores {
+		if adapter.id == shardId {
+			adapter.mu.Lock()
+			defer adapter.mu.Unlock()
+
+			resp, err := adapter.core.AddUnits(&mrpc.UpdateUnshardedRequest[*corepb.AddUnitsRequest]{
+				Now:     now,
+				Payload: req,
+			}, s.logger)
+			if err != nil {
+				return nil, err
+			}
+			err = nilifyIfEmpty(resp.ApplicationError)
+			if err != nil {
+				return nil, err
+			}
+			if settings.ResponseMeta != nil {
+				*settings.ResponseMeta = mrpc.ResponseMeta{Now: now}
+			}
+			return resp.Payload, nil
+		}
+	}
+
+	return nil, fmt.Errorf("no shard found for shardId: %s", shardId)
 }
 
 func (s *IndexerNonclusteredStub) ListShards(applicationName string) ([]string, error) {

@@ -6,14 +6,17 @@
 // shard whose range is narrower than a bucket reads the frame of the bucket it is
 // in and keeps its streams (DESIGN.md, 4.4).
 //
-//	object := header frame*
-//	header := "CPB2" bits(u8) nGroups(u32) { bucket(u16) offset(u64) length(u32) }*
-//	frame  := bucket(u16) rawLen(u32) compLen(u32) zstd(payload)
-//	payload := nTenants(uv) { len(uv) bytes }*  nStreams(uv)
-//	           { tenantIdx(uv) id(u64) nEntries(uv) { tsDelta(zigzag) lineLen(uv) line }* }*
+//	object  := header frame*
+//	header  := "CPB4" bits(u8) nGroups(u32) { bucket(u16) offset(u64) length(u32) }*
+//	frame   := bucket(u16) payloadLen(u32) payload
+//	payload := nTenants(uv) { len(uv) bytes }*  nStreams(uv) { tenantIdx(uv) id(u64) record }*
 //
-// A frame is self-delimiting and self-contained, so a range of consecutive frames
-// decodes without the header or the rest of the object.
+// A record is the lines of one stream, compressed on their own with snappy, by the Distributor (package record), and it is what an Ingester
+// replica keeps: the Distributor is the one place the lines are compressed, and the replicas, which are three for every shard, copy the
+// bytes. The frame is not compressed itself. It costs object-store volume, which a staging object has for a few minutes, and a stream that
+// has a line in an object has a record of its own in it (about 20 bytes of header besides the body).
+//
+// A frame is self-delimiting and self-contained, so a range of consecutive frames decodes without the header or the rest of the object.
 package staging
 
 import (
@@ -24,26 +27,23 @@ import (
 	"sort"
 
 	"github.com/evrblk/monstera/cluster"
-	"github.com/klauspost/compress/zstd"
 
 	"github.com/spiridonov/cowboy/pkg/corepb"
 	"github.com/spiridonov/cowboy/pkg/ids"
+	"github.com/spiridonov/cowboy/pkg/record"
 	"github.com/spiridonov/cowboy/pkg/sharding"
 )
 
 const (
-	magic        = "CPB2"
-	frameHeader  = 2 + 4 + 4
+	magic        = "CPB4"
+	frameHeader  = 2 + 4
 	maxFrameRaw  = 1 << 30
 	headerFixed  = 4 + 1 + 4
 	headerPerGrp = 2 + 8 + 4
 )
 
-// Entry is one log line.
-type Entry struct {
-	Ts   int64 // Unix nanoseconds
-	Line string
-}
+// Entry is one log line (package record).
+type Entry = record.Entry
 
 // StreamData is the lines of one stream.
 type StreamData struct {
@@ -67,11 +67,6 @@ type Object struct {
 	// Bits is the width of a bucket, in bits of the shard key.
 	Bits int
 }
-
-var (
-	enc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
-	dec, _ = zstd.NewReader(nil)
-)
 
 // Builder collects streams and writes an Object. It is not safe for concurrent use.
 type Builder struct {
@@ -105,7 +100,7 @@ func (b *Builder) Add(tenant string, id ids.StreamID, key cluster.ShardKey, entr
 func entrySize(es []Entry) int {
 	n := 0
 	for _, e := range es {
-		n += len(e.Line) + 8
+		n += len(e.Line) + len(e.Meta) + 8
 	}
 	return n
 }
@@ -187,27 +182,20 @@ func encodeFrame(bucket uint16, streams []StreamData) ([]byte, error) {
 		p = append(p, t...)
 	}
 	p = binary.AppendUvarint(p, uint64(len(streams)))
+	enc := record.Get()
+	defer record.Put(enc)
 	for _, s := range streams {
 		p = binary.AppendUvarint(p, uint64(tenantIdx[s.Tenant]))
 		p = binary.BigEndian.AppendUint64(p, uint64(s.ID))
-		p = binary.AppendUvarint(p, uint64(len(s.Entries)))
-		prev := int64(0)
-		for _, e := range s.Entries {
-			p = binary.AppendVarint(p, e.Ts-prev)
-			prev = e.Ts
-			p = binary.AppendUvarint(p, uint64(len(e.Line)))
-			p = append(p, e.Line...)
-		}
+		p, _, _ = enc.Append(p, s.Entries)
 	}
 	if len(p) > maxFrameRaw {
 		return nil, fmt.Errorf("staging: frame of %d bytes is too large", len(p))
 	}
-	comp := enc.EncodeAll(p, nil)
-	f := make([]byte, 0, frameHeader+len(comp))
+	f := make([]byte, 0, frameHeader+len(p))
 	f = binary.BigEndian.AppendUint16(f, bucket)
 	f = binary.BigEndian.AppendUint32(f, uint32(len(p)))
-	f = binary.BigEndian.AppendUint32(f, uint32(len(comp)))
-	f = append(f, comp...)
+	f = append(f, p...)
 	return f, nil
 }
 
@@ -259,33 +247,45 @@ func RangeOf(groups []Group, bits int, lo, hi uint32) (off, length int64, keyLo,
 	return groups[first].Offset, groups[last].Offset + groups[last].Length - groups[first].Offset, keyLo, keyHi, true
 }
 
-// Decode decodes a byte range made of whole frames.
+// Decode decodes a byte range made of whole frames into the entries of its streams. A reader that only keeps the records, as an Ingester
+// replica does, uses Walk.
 func Decode(b []byte) ([]StreamData, error) {
 	var out []StreamData
+	err := Walk(b, func(tenant string, id ids.StreamID, rec []byte) error {
+		r, _, err := record.Parse(rec)
+		if err == nil {
+			err = r.Check()
+		}
+		if err != nil {
+			return err
+		}
+		es, err := r.Entries()
+		if err != nil {
+			return err
+		}
+		out = append(out, StreamData{Tenant: tenant, ID: id, Entries: es})
+		return nil
+	})
+	return out, err
+}
+
+// Walk calls fn for every stream of a byte range made of whole frames, in the order they are in, with the record of its lines: bytes of b, which
+// fn must copy if it keeps them (record.Parse reads them; localstore keeps them). The tenant is a string of its own.
+func Walk(b []byte, fn func(tenant string, id ids.StreamID, rec []byte) error) error {
 	for len(b) > 0 {
 		if len(b) < frameHeader {
-			return nil, errors.New("staging: truncated frame header")
+			return errors.New("staging: truncated frame header")
 		}
-		rawLen := binary.BigEndian.Uint32(b[2:6])
-		compLen := binary.BigEndian.Uint32(b[6:10])
-		if rawLen > maxFrameRaw || int64(compLen) > int64(len(b)-frameHeader) {
-			return nil, errors.New("staging: bad frame length")
+		n := binary.BigEndian.Uint32(b[2:6])
+		if n > maxFrameRaw || int64(n) > int64(len(b)-frameHeader) {
+			return errors.New("staging: bad frame length")
 		}
-		payload, err := dec.DecodeAll(b[frameHeader:frameHeader+int(compLen)], make([]byte, 0, rawLen))
-		if err != nil {
-			return nil, fmt.Errorf("staging: %w", err)
+		if err := walkPayload(b[frameHeader:frameHeader+int(n)], fn); err != nil {
+			return err
 		}
-		if uint32(len(payload)) != rawLen {
-			return nil, errors.New("staging: frame length mismatch")
-		}
-		ss, err := decodePayload(payload)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, ss...)
-		b = b[frameHeader+int(compLen):]
+		b = b[frameHeader+int(n):]
 	}
-	return out, nil
+	return nil
 }
 
 type reader struct {
@@ -298,19 +298,6 @@ func (r *reader) uvarint() uint64 {
 		return 0
 	}
 	v, n := binary.Uvarint(r.b)
-	if n <= 0 {
-		r.err = errors.New("staging: bad varint")
-		return 0
-	}
-	r.b = r.b[n:]
-	return v
-}
-
-func (r *reader) varint() int64 {
-	if r.err != nil {
-		return 0
-	}
-	v, n := binary.Varint(r.b)
 	if n <= 0 {
 		r.err = errors.New("staging: bad varint")
 		return 0
@@ -332,11 +319,11 @@ func (r *reader) bytes(n uint64) []byte {
 	return v
 }
 
-func decodePayload(p []byte) ([]StreamData, error) {
+func walkPayload(p []byte, fn func(tenant string, id ids.StreamID, rec []byte) error) error {
 	r := &reader{b: p}
 	nt := r.uvarint()
 	if nt > uint64(len(p)) {
-		return nil, errors.New("staging: bad tenant count")
+		return errors.New("staging: bad tenant count")
 	}
 	tenants := make([]string, 0, nt)
 	for i := uint64(0); i < nt; i++ {
@@ -345,32 +332,27 @@ func decodePayload(p []byte) ([]StreamData, error) {
 	}
 	ns := r.uvarint()
 	if r.err != nil || ns > uint64(len(p)) {
-		return nil, errors.New("staging: bad stream count")
+		return errors.New("staging: bad stream count")
 	}
-	out := make([]StreamData, 0, ns)
 	for i := uint64(0); i < ns; i++ {
 		ti := r.uvarint()
 		idb := r.bytes(8)
-		ne := r.uvarint()
-		if r.err != nil || ti >= uint64(len(tenants)) || ne > uint64(len(p)) {
-			return nil, errors.New("staging: bad stream header")
+		if r.err != nil || ti >= uint64(len(tenants)) {
+			return errors.New("staging: bad stream header")
 		}
-		s := StreamData{Tenant: tenants[ti], ID: ids.StreamID(binary.BigEndian.Uint64(idb)), Entries: make([]Entry, 0, ne)}
-		prev := int64(0)
-		for j := uint64(0); j < ne; j++ {
-			prev += r.varint()
-			ln := r.uvarint()
-			s.Entries = append(s.Entries, Entry{Ts: prev, Line: string(r.bytes(ln))})
+		_, n, err := record.Parse(r.b)
+		if err != nil {
+			return fmt.Errorf("staging: %w", err)
 		}
-		if r.err != nil {
-			return nil, r.err
+		if err := fn(tenants[ti], ids.StreamID(binary.BigEndian.Uint64(idb)), r.b[:n]); err != nil {
+			return err
 		}
-		out = append(out, s)
+		r.b = r.b[n:]
 	}
 	if len(r.b) != 0 {
-		return nil, errors.New("staging: trailing bytes in frame")
+		return errors.New("staging: trailing bytes in frame")
 	}
-	return out, nil
+	return nil
 }
 
 // ReadHeader parses the header of a whole object, for tools and tests: the bucket bits and the groups.

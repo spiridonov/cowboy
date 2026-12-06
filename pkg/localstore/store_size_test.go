@@ -12,8 +12,8 @@ import (
 )
 
 // sizedParams cut by the size of the chunk only: the age and the window are far away.
-func sizedParams(target, block int64) Params {
-	return Params{MaxAge: 1000 * time.Hour, Window: 1000 * time.Hour, TargetBytes: target, BlockBytes: block}
+func sizedParams(target int64) Params {
+	return Params{MaxAge: 1000 * time.Hour, Window: 1000 * time.Hour, TargetBytes: target}
 }
 
 // sized is the record of a stream in a slice: n lines of about size bytes. The lines of a noisy record are random hex, which
@@ -37,13 +37,14 @@ func sized(seq uint64, n, size int, noisy bool, rng *rand.Rand) []chunk.Entry {
 	return out
 }
 
-// With the blocks of a chunk and the target of Loki, a run is a chunk of the target size whatever its lines: the ones that compress
-// 15 to 1 and the ones that hardly compress.
+// With the target of Loki, a run is a chunk of about the target size whatever its lines: the ones that compress 15 to 1 and the ones that
+// hardly compress. The size of a run is the sum of what its records cost (the zstd of each, in the proportion of a chunk's snappy), so
+// the chunk is near the target and not on it: within a third of it.
 func TestTheSizeOfARunIsTheSizeOfItsChunkWhateverTheLines(t *testing.T) {
 	const target = 1572864 // Loki's 1.5 MiB: the test does not follow the default, which would make it slower
 	for name, noisy := range map[string]bool{"lines that compress a lot": false, "lines that do not": true} {
 		t.Run(name, func(t *testing.T) {
-			s := openP(t, sizedParams(target, 0))
+			s := openP(t, sizedParams(target))
 			k := Key{"t", 1}
 			rng := rand.New(rand.NewSource(7))
 			seq := uint64(0)
@@ -60,7 +61,7 @@ func TestTheSizeOfARunIsTheSizeOfItsChunkWhateverTheLines(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, cs, 1, "run %d is one chunk", i)
 				size := len(cs[0].Data)
-				require.InDelta(t, target, size, 0.05*target, "run %d (%d records): a chunk of %d bytes", i, run.Last-run.First+1, size)
+				require.InDelta(t, target, size, 0.35*target, "run %d (%d records): a chunk of %d bytes", i, run.Last-run.First+1, size)
 				if i == 0 || size < lo {
 					lo = size
 				}
@@ -73,7 +74,7 @@ func TestTheSizeOfARunIsTheSizeOfItsChunkWhateverTheLines(t *testing.T) {
 
 // The same raw bytes make more runs when they compress less: a run is cut by its compressed size, not by its raw one.
 func TestLinesThatCompressLessMakeMoreRuns(t *testing.T) {
-	p := sizedParams(48<<10, 8<<10)
+	p := sizedParams(48 << 10)
 	count := func(noisy bool) int {
 		s := openP(t, p)
 		k := Key{"t", 1}
@@ -90,8 +91,8 @@ func TestLinesThatCompressLessMakeMoreRuns(t *testing.T) {
 
 // A run of a stream is measured from the stream's own lines: a stream that starts in the middle of a store's life, or whose earlier
 // runs were flushed and compacted away, is measured as one that was there from the start.
-func TestCompactingTheFileUnderAnOpenRunDoesNotChangeHowItIsMeasured(t *testing.T) {
-	p := sizedParams(24<<10, 4<<10)
+func TestCompactingTheBlocksUnderAnOpenRunDoesNotChangeHowItIsMeasured(t *testing.T) {
+	p := sizedParams(24 << 10)
 	k := Key{"t", 1}
 	rng := rand.New(rand.NewSource(3))
 	plain, compacted := openP(t, p), openP(t, p)
@@ -101,6 +102,10 @@ func TestCompactingTheFileUnderAnOpenRunDoesNotChangeHowItIsMeasured(t *testing.
 		es := sized(seq, 4, 100, seq%3 != 0, rng)
 		require.NoError(t, plain.Append(k, seq, 10, es))
 		require.NoError(t, compacted.Append(k, seq, 10, es))
+		if seq%7 == 0 {
+			_, err := compacted.Seal() // so that there are blocks to give up
+			require.NoError(t, err)
+		}
 		require.Equal(t, snap(plain).open, snap(compacted).open, "after record %d", seq)
 		// the runs that the second store has closed are flushed, and the file loses what is behind the open run, in the middle of
 		// its block
@@ -128,7 +133,7 @@ func TestCompactingTheFileUnderAnOpenRunDoesNotChangeHowItIsMeasured(t *testing.
 
 // A stream that has lines of a few records only is measured from them alone: another stream, another run, other blocks.
 func TestTwoStreamsAreMeasuredEachByItsOwnLines(t *testing.T) {
-	p := sizedParams(16<<10, 2<<10)
+	p := sizedParams(16 << 10)
 	a, b := Key{"t", 1}, Key{"t", 2}
 	rng := rand.New(rand.NewSource(5))
 	both, onlyA := openP(t, p), openP(t, p)
@@ -149,7 +154,7 @@ func TestTwoStreamsAreMeasuredEachByItsOwnLines(t *testing.T) {
 }
 
 func TestARecordThatIsBiggerThanTheTargetClosesTheRunOnItsOwn(t *testing.T) {
-	p := sizedParams(4<<10, 1<<10)
+	p := sizedParams(4 << 10)
 	k := Key{"t", 1}
 	rng := rand.New(rand.NewSource(9))
 	s := openP(t, p)
@@ -159,17 +164,4 @@ func TestARecordThatIsBiggerThanTheTargetClosesTheRunOnItsOwn(t *testing.T) {
 	// 20 KB that compress to a few hundred bytes are not a chunk yet
 	require.NoError(t, s.Append(k, 2, 10, sized(2, 200, 100, false, rng)))
 	require.Equal(t, runs(k, 2, 2), snap(s).open)
-}
-
-func TestTheRecordsAfterTheLastBlockAreCountedAtTheRatioOfTheBlocks(t *testing.T) {
-	require.EqualValues(t, 100, openRun{blockBytes: 100}.size(), "nothing is measured yet: a byte for a byte")
-	require.EqualValues(t, 70, openRun{done: 50, doneBytes: 500, blockBytes: 200}.size(), "50 for 500, so 20 for 200")
-	require.EqualValues(t, 50, openRun{done: 50, doneBytes: 500}.size(), "a run that ends on a block")
-}
-
-func TestBlockBytesDefaultsToTheBlockOfAChunk(t *testing.T) {
-	s := openP(t, Params{MaxAge: time.Hour, Window: time.Hour, TargetBytes: 1})
-	require.EqualValues(t, chunk.BlockBytes, s.params.BlockBytes)
-	_, err := Open(t.TempDir()+"/x", Params{MaxAge: time.Hour, Window: time.Hour, TargetBytes: 1, BlockBytes: -1})
-	require.Error(t, err)
 }

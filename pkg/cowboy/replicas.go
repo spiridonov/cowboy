@@ -25,6 +25,7 @@ type WorkerClients struct {
 	StagingLayout topology.Layout
 	Ingester      coreapis.IngesterClientApi
 	Indexer       coreapis.IndexerClientApi
+	IndexerLayout topology.Layout // the Indexer layout, which a flush groups its units by
 }
 
 // MonsteraWorkerClients reaches the four applications through a Monstera client, and reads the StagingService layout from it, so
@@ -34,6 +35,7 @@ func MonsteraWorkerClients(c *monstera.Client) WorkerClients {
 		IdService: coreapis.NewIdServiceMonsteraStub(c), Staging: coreapis.NewStagingServiceMonsteraStub(c),
 		StagingLayout: topology.ClientLayout{Client: c, App: StagingServiceApp},
 		Ingester:      coreapis.NewIngesterMonsteraStub(c), Indexer: coreapis.NewIndexerMonsteraStub(c),
+		IndexerLayout: topology.ClientLayout{Client: c, App: IndexerApp},
 	}
 }
 
@@ -245,7 +247,7 @@ func (h *ReplicaWorkers) build(r *replica) *workers.IngesterWorker {
 	cfg := h.template
 	cfg.Shard = r.shard
 	cfg.Ingester, cfg.Indexer, cfg.Staging, cfg.IdService = h.clients.Ingester, h.clients.Indexer, h.clients.Staging, h.clients.IdService
-	cfg.StagingLayout = h.clients.StagingLayout
+	cfg.StagingLayout, cfg.IndexerLayout = h.clients.StagingLayout, h.clients.IndexerLayout
 	if h.baseDir != "" {
 		cfg.Dir = filepath.Join(h.baseDir, r.id) // a directory of its own for every replica
 	}

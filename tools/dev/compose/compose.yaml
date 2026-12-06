@@ -11,7 +11,7 @@
 name: cowboy
 
 x-image: &image
-  image: cowboy:dev
+  image: ${COWBOY_IMAGE:-cowboy:dev}
   build:
     context: ../../.. # the root of the repository: the image is built from the Go sources
     dockerfile: tools/dev/compose/Dockerfile
@@ -39,8 +39,10 @@ services:
       - node
       - --data-dir=/data
       - --object-dir=/objects
+      - --object-nosync
       - --monstera-listen-addr=:9000
       - --prometheus-listen-addr=:2112
+      - --pprof-listen-addr=:6060
       - --monstera-nodes=node-1:9000,node-2:9000,node-3:9000
       - --zone=zone-a
       - --ingester-shards=${INGESTER_SHARDS:-4}
@@ -58,6 +60,12 @@ services:
       - objects:/objects
     ports:
       - "2121:2112" # Prometheus metrics
+      - "6061:6060" # Go profiler: go tool pprof http://localhost:6061/debug/pprof/profile
+    environment: &gc
+      # A collection for each 2x of live data, not each 1x (the default), and a limit under which the process stays, so that a laptop's few GB are
+      # not outgrown: with a limit of its own the collector works harder as the heap nears it, instead of the kernel killing the process.
+      GOGC: ${GOGC:-200}
+      GOMEMLIMIT: ${GOMEMLIMIT:-1400MiB}
     restart: unless-stopped
     stop_grace_period: 30s
 
@@ -69,8 +77,10 @@ services:
       - node
       - --data-dir=/data
       - --object-dir=/objects
+      - --object-nosync
       - --monstera-listen-addr=:9000
       - --prometheus-listen-addr=:2112
+      - --pprof-listen-addr=:6060
       - --monstera-nodes=node-1:9000,node-2:9000,node-3:9000
       - --zone=zone-b
       - --ingester-shards=${INGESTER_SHARDS:-4}
@@ -86,6 +96,8 @@ services:
       - objects:/objects
     ports:
       - "2122:2112"
+      - "6062:6060" # Go profiler: go tool pprof http://localhost:6062/debug/pprof/profile
+    environment: *gc
     restart: unless-stopped
     stop_grace_period: 30s
 
@@ -97,8 +109,10 @@ services:
       - node
       - --data-dir=/data
       - --object-dir=/objects
+      - --object-nosync
       - --monstera-listen-addr=:9000
       - --prometheus-listen-addr=:2112
+      - --pprof-listen-addr=:6060
       - --monstera-nodes=node-1:9000,node-2:9000,node-3:9000
       - --zone=zone-c
       - --ingester-shards=${INGESTER_SHARDS:-4}
@@ -114,6 +128,8 @@ services:
       - objects:/objects
     ports:
       - "2123:2112"
+      - "6063:6060" # Go profiler: go tool pprof http://localhost:6063/debug/pprof/profile
+    environment: *gc
     restart: unless-stopped
     stop_grace_period: 30s
 
@@ -141,8 +157,10 @@ services:
       - run
       - gateway
       - --object-dir=/objects
+      - --object-nosync
       - --http-listen-addr=:3100
       - --prometheus-listen-addr=:2112
+      - --pprof-listen-addr=:6060
       - --monstera-nodes=node-1:9000,node-2:9000,node-3:9000
       - --zone=zone-a
       - --ingester-shards=${INGESTER_SHARDS:-4}
@@ -159,6 +177,11 @@ services:
     ports:
       - "3100:3100" # the Loki HTTP API
       - "2120:2112"
+      - "6060:6060" # Go profiler: go tool pprof http://localhost:6060/debug/pprof/profile
+    environment:
+      # a small heap (the stream cache and the pushes in flight) and a lot of allocation: a collection for each 5x of live data
+      GOGC: ${GATEWAY_GOGC:-400}
+      GOMEMLIMIT: ${GATEWAY_GOMEMLIMIT:-1000MiB}
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3100/ready"]
       interval: 5s
@@ -199,6 +222,41 @@ services:
       LIMIT: ${LIMIT:-}
     volumes:
       - ./load.js:/load.js:ro
+    depends_on:
+      gateway:
+        condition: service_healthy
+    restart: "no"
+
+  # The realistic load (load-realistic.js, tools/dev/loadgen), as a container on the cluster's network, the way `k6` is: one pod of the indexed
+  # Job of the Kubernetes tooling. Run it with bench.sh, which also measures what the cluster spent. The settings are the environment variables of
+  # load-realistic.js; an empty one is its default.
+  k6-realistic:
+    profiles: ["load"]
+    image: ${K6_IMAGE:-cowboy-k6:dev}
+    build:
+      context: ../../..
+      dockerfile: tools/dev/compose/Dockerfile
+      target: k6
+    entrypoint: ["k6", "run", "/load-realistic.js"]
+    environment:
+      URL: http://gateway:3100
+      MBPS: ${MBPS:-}
+      TOTAL_STREAMS: ${TOTAL_STREAMS:-}
+      CELL_MBPS: ${CELL_MBPS:-}
+      TENANTS: ${TENANTS:-}
+      VUS: ${VUS:-}
+      DURATION: ${DURATION:-}
+      SEED_RATE: ${SEED_RATE:-}
+      SEED_STREAMS: ${SEED_STREAMS:-}
+      SEED_SECONDS: ${SEED_SECONDS:-}
+      LIFETIME: ${LIFETIME:-}
+      BURST: ${BURST:-}
+      SIGMA: ${SIGMA:-}
+      SEED: ${SEED:-}
+      RAMP_SECONDS: ${RAMP_SECONDS:-}
+      STRUCTURED: ${STRUCTURED:-}
+    volumes:
+      - ./load-realistic.js:/load-realistic.js:ro
     depends_on:
       gateway:
         condition: service_healthy

@@ -6,7 +6,7 @@ require (
 	github.com/RoaringBitmap/roaring/v2 v2.30.0
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/evrblk/fenestra v0.0.0-20260724141201-56c281e924fc
-	github.com/evrblk/monstera v0.0.0-20261203223813-e2beed710d24
+	github.com/evrblk/monstera v0.0.0-20261204205314-b5ebc8738881
 	github.com/evrblk/yellowstone-common v0.0.0-20261204141456-98c1626477fb
 	github.com/golang/snappy v1.0.0
 	github.com/grafana/loki/v3 v3.0.0-20261124204938-811fabe9ce16
@@ -89,6 +89,7 @@ require (
 	github.com/json-iterator/go v1.1.12 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
 	github.com/klauspost/crc32 v1.3.0 // indirect
+	github.com/kylelemons/godebug v1.1.0 // indirect
 	github.com/mattn/go-colorable v0.1.16 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mdlayher/socket v0.8.0 // indirect

@@ -42,6 +42,9 @@ func Find(shards []Shard, k cluster.ShardKey) (Shard, bool) {
 // IdServiceApp is the name of the IdService application in the Monstera cluster config.
 const IdServiceApp = "CowboyIdService"
 
+// IndexerApp is the name of the Indexer application in the Monstera cluster config.
+const IndexerApp = "CowboyIndexer"
+
 // Sole is the layout of an application that has one shard, whose ID the client can list: that shard owns the whole keyspace. A caller that
 // was not given a layout uses it, and it is an error if the application turns out to have several shards: a caller that routes by shard needs
 // their ranges.

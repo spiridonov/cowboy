@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"path/filepath"
 	"sort"
 	"testing"
 
@@ -569,7 +570,7 @@ func TestFinalizableThroughIsTheDefinitionOnRandomRuns(t *testing.T) {
 // The same on runs that were cut and flushed by the store itself, thick stream and thin.
 func TestFinalizableThroughOnRealRuns(t *testing.T) {
 	x, y := Key{"t", 1}, Key{"t", 2}
-	size := int64(len(encode(1, es(1, 1, "x"))))
+	size := recordSize(1, es(1, 1, "x"))
 	s := openP(t, Params{MaxAge: 100, Window: 1000, TargetBytes: 2 * size}) // a run of x is two records
 	for seq := uint64(1); seq <= 6; seq++ {
 		require.NoError(t, s.Append(x, seq, 10, es(1, 1, "x")))
@@ -668,7 +669,7 @@ func TestAnEntryOutlivesItsFileUntilForgetPassesItsLastSeq(t *testing.T) {
 	changed, _, err := s.Compact(1000+retain, retain, 10)
 	require.NoError(t, err)
 	require.Equal(t, 1, changed)
-	require.False(t, exists(t, s.path(x)), "x has nothing left on disk")
+	require.False(t, hasData(s, x), "x has nothing left on disk")
 	require.True(t, s.Has(x), "but the store has not forgotten it")
 	require.Equal(t, []ids.StreamID{2}, s.Streams("t"), "a stream without a file is not listed")
 	require.Equal(t, 1, s.Stats().Streams)
@@ -678,7 +679,7 @@ func TestAnEntryOutlivesItsFileUntilForgetPassesItsLastSeq(t *testing.T) {
 	// the slice 9 is downloaded again after a failure elsewhere in it: x already reached it, so nothing is appended or cut
 	require.NoError(t, s.Append(x, 9, 20, lines(x, 9, 1)))
 	require.NoError(t, s.Append(x, 5, 10, lines(x, 5, 1)))
-	require.False(t, exists(t, s.path(x)), "adds nothing")
+	require.False(t, hasData(s, x), "adds nothing")
 	require.Equal(t, []Run{r(y, 8, 12)}, s.Closed(0))
 	require.Equal(t, []Run{r(y, 8, 12)}, snap(s).every(), "and x has no run, not even a second run of the lines that were flushed")
 
@@ -686,7 +687,7 @@ func TestAnEntryOutlivesItsFileUntilForgetPassesItsLastSeq(t *testing.T) {
 	s.Forget(8, 1500)
 	require.True(t, s.Has(x))
 	require.NoError(t, s.Append(x, 9, 20, lines(x, 9, 1)))
-	require.False(t, exists(t, s.path(x)))
+	require.False(t, hasData(s, x))
 	require.Equal(t, []Run{r(y, 8, 12)}, snap(s).every())
 
 	// once it has finalized past all of it, nothing of x is left
@@ -761,13 +762,13 @@ func TestASeededStreamWhoseFileIsGoneIsNotCutTwice(t *testing.T) {
 	s.MarkFlushed(r(k, 4, 4), 100)
 	_, _, err := s.Compact(100+retain, retain, 10)
 	require.NoError(t, err)
-	require.False(t, exists(t, s.path(k)))
+	require.False(t, hasData(s, k))
 	require.True(t, s.Has(k))
 	// the slices are downloaded again
 	for seq := uint64(1); seq <= 4; seq++ {
 		put(t, s, k, seq, int64(seq)*10, 1)
 	}
-	require.False(t, exists(t, s.path(k)), "none is appended twice")
+	require.False(t, hasData(s, k), "none is appended twice")
 	require.Empty(t, snap(s).every())
 	require.Empty(t, s.Closed(0))
 	require.False(t, s.Unflushed())
@@ -829,7 +830,7 @@ func TestRecordsInNoRunAreFreedWhenTheCoreFinalizesPastThem(t *testing.T) {
 	changed, _, err = s.Compact(500+retain, retain, 10)
 	require.NoError(t, err)
 	require.Equal(t, 1, changed)
-	require.False(t, exists(t, s.path(k)))
+	require.False(t, hasData(s, k))
 	require.Zero(t, s.Stats().Bytes)
 	require.False(t, s.Has(k))
 	require.Zero(t, entries(s))
@@ -850,5 +851,57 @@ func TestMarkFlushedFreesTheRecordsBeforeTheRun(t *testing.T) {
 	changed, _, err = s.Compact(70, 0, 10)
 	require.NoError(t, err)
 	require.Equal(t, 1, changed)
-	require.False(t, exists(t, s.path(k)))
+	require.False(t, hasData(s, k))
+}
+
+// A store of many streams must not scan all of its candidates for each file it compacts: Compact looks at them once, visits the due
+// streams in the order of tenant and ID, at most maxFiles of them, and says that more are due when it did not get to all.
+func TestCompactVisitsDueStreamsInOrderInOneLook(t *testing.T) {
+	s := open(t)
+	const streams = 40
+	for i := 1; i <= streams; i++ {
+		k := Key{"t", ids.StreamID(streams + 1 - i)} // made in the opposite order of the IDs
+		put(t, s, k, uint64(i), 10, 1)
+		s.Advance(k, uint64(i), 100) // its record was flushed by someone else
+	}
+	due, more := s.dueKeys(100, 0, 15)
+	require.True(t, more)
+	require.Len(t, due, 15)
+	for i := 1; i < len(due); i++ {
+		require.Less(t, due[i-1].ID, due[i].ID)
+	}
+	require.EqualValues(t, 1, due[0].ID)
+	changed, more, err := s.Compact(100, 0, 15)
+	require.NoError(t, err)
+	require.Equal(t, 15, changed)
+	require.True(t, more)
+	for more {
+		_, more, err = s.Compact(100, 0, 15)
+		require.NoError(t, err)
+	}
+	due, more = s.dueKeys(100, 0, 15)
+	require.Empty(t, due)
+	require.False(t, more)
+}
+
+// BenchmarkCompactWithManyStreams is the cost of a sync that finds nothing due in a store of 200k streams that all have free records
+// waiting for their retain period.
+func BenchmarkCompactWithManyStreams(b *testing.B) {
+	s, err := Open(filepath.Join(b.TempDir(), "store"), small)
+	require.NoError(b, err)
+	for i := 1; i <= 200_000; i++ {
+		k := Key{"t", ids.StreamID(i)}
+		s.Seed(k, 0)
+		s.mu.Lock()
+		fi := s.index["t"][k.ID]
+		fi.freeThrough, fi.freeAt = 5, 1000
+		s.candidates[k] = struct{}{}
+		s.mu.Unlock()
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := s.Compact(1000, 1000, 1000); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

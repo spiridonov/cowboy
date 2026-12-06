@@ -1208,6 +1208,7 @@ type CowboyIndexerReaderApi interface {
 type CowboyIndexerUpdaterApi interface {
 	AddStreams(ctx context.Context, req *corepb.AddStreamsRequest, opts ...mrpc.CallOption) (*corepb.AddStreamsResponse, error)
 	AddChunks(ctx context.Context, req *corepb.AddChunksRequest, opts ...mrpc.CallOption) (*corepb.AddChunksResponse, error)
+	AddUnits(ctx context.Context, req *corepb.AddUnitsRequest, opts ...mrpc.CallOption) (*corepb.AddUnitsResponse, error)
 }
 
 // CowboyIndexerWorkerFactory builds one worker of CowboyIndexer from its env. It is called on every
@@ -1438,6 +1439,51 @@ func (u *cowboyIndexerUpdater) AddChunks(ctx context.Context, methodReq *corepb.
 		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
 	methodResp := &corepb.AddChunksResponse{}
+	err = methodResp.UnmarshalBinary(rpcResp.Data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+
+	if settings.ResponseMeta != nil {
+		*settings.ResponseMeta = mrpc.ResponseMeta{Now: now}
+	}
+	return methodResp, nilifyIfEmpty(rpcResp.Error)
+}
+
+func (u *cowboyIndexerUpdater) AddUnits(ctx context.Context, methodReq *corepb.AddUnitsRequest, opts ...mrpc.CallOption) (*corepb.AddUnitsResponse, error) {
+	settings := mrpc.ApplyCallOptions(opts...)
+	now := time.Now().UnixNano()
+
+	if err := methodReq.Validate(); err != nil {
+		return nil, mrpc.NewError(mrpc.InvalidRequest, err.Error())
+	}
+
+	methodReqBytes, err := methodReq.MarshalBinary()
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
+	}
+	rpcReq := &mrpc.Request{
+		Data:             methodReqBytes,
+		IdempotencyToken: settings.IdempotencyToken,
+		MethodNumber:     3,
+		Now:              now,
+	}
+	rpcReqBytes, err := rpcReq.MarshalVT()
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
+	}
+
+	respBytes, err := u.host.Propose(ctx, rpcReqBytes, 0, false)
+	if err != nil {
+		return nil, err
+	}
+
+	rpcResp := &mrpc.Response{}
+	err = rpcResp.UnmarshalVT(respBytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+	methodResp := &corepb.AddUnitsResponse{}
 	err = methodResp.UnmarshalBinary(rpcResp.Data)
 	if err != nil {
 		return nil, fmt.Errorf("failed to unmarshal response: %w", err)

@@ -15,6 +15,7 @@ import (
 	"github.com/spiridonov/cowboy/pkg/distributor"
 	"github.com/spiridonov/cowboy/pkg/ids"
 	"github.com/spiridonov/cowboy/pkg/querier"
+	"github.com/spiridonov/cowboy/pkg/structmeta"
 )
 
 const maxPushBody = 64 << 20
@@ -73,7 +74,23 @@ func decodeJSONPush(body io.Reader, gzipped bool) ([]distributor.Stream, error) 
 			if err != nil {
 				return nil, fmt.Errorf("bad timestamp %q", tsStr)
 			}
-			ds.Entries = append(ds.Entries, distributor.Entry{Ts: ts, Line: line})
+			e := distributor.Entry{Ts: ts, Line: line}
+			if len(v) > 2 {
+				// the third element is the entry's structured metadata, an object of names and values
+				var md map[string]string
+				if err := json.Unmarshal(v[2], &md); err != nil {
+					return nil, errors.New("the structured metadata of a value must be an object of strings")
+				}
+				ps := make([]structmeta.Pair, 0, len(md))
+				for k, val := range md {
+					ps = append(ps, structmeta.Pair{Name: k, Value: val})
+				}
+				if err := checkMeta(ps); err != nil {
+					return nil, err
+				}
+				e.Meta = structmeta.Pack(ps)
+			}
+			ds.Entries = append(ds.Entries, e)
 		}
 		streams = append(streams, ds)
 	}
@@ -141,7 +158,7 @@ func decodeQueryRange(v url.Values, now time.Time) (*QueryRangeRequest, error) {
 	return req, nil
 }
 
-// encodeStreams renders a query result as Loki's streams response.
+// rangeResponse is Loki's streams response.
 type rangeResponse struct {
 	Status string `json:"status"`
 	Data   struct {
@@ -153,10 +170,29 @@ type rangeResponse struct {
 
 type resultStream struct {
 	Stream map[string]string `json:"stream"`
-	Values [][2]string       `json:"values"`
+	Values [][]any           `json:"values"`
 }
 
-func encodeStreams(res []querier.Stream) (*rangeResponse, error) {
+// categorizeFlag is the value of X-Loki-Response-Encoding-Flags that asks for the structured metadata of a line to be said apart from the
+// labels of its stream, as a third element of the value; without it Loki puts the metadata among the stream's labels.
+const categorizeFlag = "categorize-labels"
+
+// wantsCategorized says whether the request asks for the metadata of a line to be set apart from the stream's labels.
+func wantsCategorized(r *http.Request) bool {
+	for _, v := range r.Header.Values("X-Loki-Response-Encoding-Flags") {
+		for _, f := range strings.Split(v, ",") {
+			if strings.TrimSpace(f) == categorizeFlag {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// encodeStreams renders a query result. A line's structured metadata is a third element of its value, {"structuredMetadata": {...}}, if the
+// request asked for it to be categorized; if not it is among the stream's labels, as in Loki, and the lines of one stream that differ in it
+// are streams of their own, a label of the metadata that the stream has already being called name_extracted.
+func encodeStreams(res []querier.Stream, categorize bool) (*rangeResponse, error) {
 	var out rangeResponse
 	out.Status = "success"
 	out.Data.ResultType = "streams"
@@ -167,14 +203,62 @@ func encodeStreams(res []querier.Stream) (*rangeResponse, error) {
 		if err != nil {
 			return nil, err
 		}
-		rs := resultStream{Stream: map[string]string{}, Values: make([][2]string, 0, len(s.Entries))}
-		for _, l := range ls {
-			rs.Stream[l.Name] = l.Value
+		labels := func() map[string]string {
+			m := make(map[string]string, len(ls))
+			for _, l := range ls {
+				m[l.Name] = l.Value
+			}
+			return m
 		}
+		if categorize {
+			rs := resultStream{Stream: labels(), Values: make([][]any, 0, len(s.Entries))}
+			for _, e := range s.Entries {
+				v := []any{strconv.FormatInt(e.Ts, 10), e.Line}
+				if e.Meta != "" {
+					ps, err := structmeta.Unpack(e.Meta)
+					if err != nil {
+						return nil, err
+					}
+					md := make(map[string]string, len(ps))
+					for _, p := range ps {
+						md[p.Name] = p.Value
+					}
+					v = append(v, map[string]map[string]string{"structuredMetadata": md})
+				}
+				rs.Values = append(rs.Values, v)
+			}
+			out.Data.Result = append(out.Data.Result, rs)
+			continue
+		}
+		// the entries of the stream grouped by their metadata, in the order the metadata first shows up
+		at := map[string]int{}
+		first := len(out.Data.Result)
 		for _, e := range s.Entries {
-			rs.Values = append(rs.Values, [2]string{strconv.FormatInt(e.Ts, 10), e.Line})
+			i, ok := at[e.Meta]
+			if !ok {
+				i = len(out.Data.Result)
+				at[e.Meta] = i
+				m := labels()
+				if e.Meta != "" {
+					ps, err := structmeta.Unpack(e.Meta)
+					if err != nil {
+						return nil, err
+					}
+					for _, p := range ps {
+						name := p.Name
+						if _, taken := m[name]; taken {
+							name += "_extracted"
+						}
+						m[name] = p.Value
+					}
+				}
+				out.Data.Result = append(out.Data.Result, resultStream{Stream: m})
+			}
+			out.Data.Result[i].Values = append(out.Data.Result[i].Values, []any{strconv.FormatInt(e.Ts, 10), e.Line})
 		}
-		out.Data.Result = append(out.Data.Result, rs)
+		if len(out.Data.Result) == first && len(s.Entries) == 0 {
+			out.Data.Result = append(out.Data.Result, resultStream{Stream: labels(), Values: [][]any{}})
+		}
 	}
 	return &out, nil
 }

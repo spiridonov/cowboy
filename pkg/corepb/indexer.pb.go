@@ -504,6 +504,168 @@ func (x *AddChunksResponse) GetAdded() int32 {
 	return 0
 }
 
+// UnitBatch is what a flush adds to one unit: the streams the unit may not know yet, with their labels (a stream it knows is left as it is,
+// as AddStreams does), and the chunks, which are registered after them. The streams of the batch need not be listed for the chunks to be.
+type UnitBatch struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Unit          *UnitRef               `protobuf:"bytes,1,opt,name=unit,proto3" json:"unit,omitempty"`
+	Streams       []*StreamDef           `protobuf:"bytes,2,rep,name=streams,proto3" json:"streams,omitempty"`
+	Chunks        []*StreamChunks        `protobuf:"bytes,3,rep,name=chunks,proto3" json:"chunks,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UnitBatch) Reset() {
+	*x = UnitBatch{}
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UnitBatch) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UnitBatch) ProtoMessage() {}
+
+func (x *UnitBatch) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UnitBatch.ProtoReflect.Descriptor instead.
+func (*UnitBatch) Descriptor() ([]byte, []int) {
+	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *UnitBatch) GetUnit() *UnitRef {
+	if x != nil {
+		return x.Unit
+	}
+	return nil
+}
+
+func (x *UnitBatch) GetStreams() []*StreamDef {
+	if x != nil {
+		return x.Streams
+	}
+	return nil
+}
+
+func (x *UnitBatch) GetChunks() []*StreamChunks {
+	if x != nil {
+		return x.Chunks
+	}
+	return nil
+}
+
+// AddUnits adds the streams and the chunks of many units, all of them units of the shard the request is sent to, as one update: what a flush
+// of a few thousand runs does is a commit of the shard, not one or two for each tenant. The whole request is applied or none of it. A unit
+// outside the shard's range, a chunk of a stream the unit does not know (and the batch does not define), or a bad chunk refuses all.
+type AddUnitsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Units         []*UnitBatch           `protobuf:"bytes,1,rep,name=units,proto3" json:"units,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AddUnitsRequest) Reset() {
+	*x = AddUnitsRequest{}
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AddUnitsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AddUnitsRequest) ProtoMessage() {}
+
+func (x *AddUnitsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AddUnitsRequest.ProtoReflect.Descriptor instead.
+func (*AddUnitsRequest) Descriptor() ([]byte, []int) {
+	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *AddUnitsRequest) GetUnits() []*UnitBatch {
+	if x != nil {
+		return x.Units
+	}
+	return nil
+}
+
+type AddUnitsResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// How many streams were new to their units, and how many chunks.
+	StreamsAdded  int32 `protobuf:"varint,1,opt,name=streams_added,json=streamsAdded,proto3" json:"streams_added,omitempty"`
+	ChunksAdded   int32 `protobuf:"varint,2,opt,name=chunks_added,json=chunksAdded,proto3" json:"chunks_added,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AddUnitsResponse) Reset() {
+	*x = AddUnitsResponse{}
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AddUnitsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AddUnitsResponse) ProtoMessage() {}
+
+func (x *AddUnitsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AddUnitsResponse.ProtoReflect.Descriptor instead.
+func (*AddUnitsResponse) Descriptor() ([]byte, []int) {
+	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *AddUnitsResponse) GetStreamsAdded() int32 {
+	if x != nil {
+		return x.StreamsAdded
+	}
+	return 0
+}
+
+func (x *AddUnitsResponse) GetChunksAdded() int32 {
+	if x != nil {
+		return x.ChunksAdded
+	}
+	return 0
+}
+
 // SelectChunks returns, for each stream of the unit that matches the selector, the chunks that
 // overlap [start_ns, end_ns], oldest first. The answer comes in pages: a page ends after the stream
 // that brings it to `limit` chunks, so the chunks of a stream are never split across pages, and the
@@ -524,7 +686,7 @@ type SelectChunksRequest struct {
 
 func (x *SelectChunksRequest) Reset() {
 	*x = SelectChunksRequest{}
-	mi := &file_pkg_corepb_indexer_proto_msgTypes[9]
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -536,7 +698,7 @@ func (x *SelectChunksRequest) String() string {
 func (*SelectChunksRequest) ProtoMessage() {}
 
 func (x *SelectChunksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_corepb_indexer_proto_msgTypes[9]
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -549,7 +711,7 @@ func (x *SelectChunksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SelectChunksRequest.ProtoReflect.Descriptor instead.
 func (*SelectChunksRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{9}
+	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *SelectChunksRequest) GetUnit() *UnitRef {
@@ -605,7 +767,7 @@ type SelectedStream struct {
 
 func (x *SelectedStream) Reset() {
 	*x = SelectedStream{}
-	mi := &file_pkg_corepb_indexer_proto_msgTypes[10]
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -617,7 +779,7 @@ func (x *SelectedStream) String() string {
 func (*SelectedStream) ProtoMessage() {}
 
 func (x *SelectedStream) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_corepb_indexer_proto_msgTypes[10]
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -630,7 +792,7 @@ func (x *SelectedStream) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SelectedStream.ProtoReflect.Descriptor instead.
 func (*SelectedStream) Descriptor() ([]byte, []int) {
-	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{10}
+	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *SelectedStream) GetId() uint64 {
@@ -665,7 +827,7 @@ type SelectChunksResponse struct {
 
 func (x *SelectChunksResponse) Reset() {
 	*x = SelectChunksResponse{}
-	mi := &file_pkg_corepb_indexer_proto_msgTypes[11]
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -677,7 +839,7 @@ func (x *SelectChunksResponse) String() string {
 func (*SelectChunksResponse) ProtoMessage() {}
 
 func (x *SelectChunksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_corepb_indexer_proto_msgTypes[11]
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -690,7 +852,7 @@ func (x *SelectChunksResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SelectChunksResponse.ProtoReflect.Descriptor instead.
 func (*SelectChunksResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{11}
+	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *SelectChunksResponse) GetStreams() []*SelectedStream {
@@ -718,7 +880,7 @@ type UnitMeta struct {
 
 func (x *UnitMeta) Reset() {
 	*x = UnitMeta{}
-	mi := &file_pkg_corepb_indexer_proto_msgTypes[12]
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -730,7 +892,7 @@ func (x *UnitMeta) String() string {
 func (*UnitMeta) ProtoMessage() {}
 
 func (x *UnitMeta) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_corepb_indexer_proto_msgTypes[12]
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -743,7 +905,7 @@ func (x *UnitMeta) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnitMeta.ProtoReflect.Descriptor instead.
 func (*UnitMeta) Descriptor() ([]byte, []int) {
-	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{12}
+	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *UnitMeta) GetNextOrdinal() uint32 {
@@ -771,7 +933,7 @@ type IndexedStream struct {
 
 func (x *IndexedStream) Reset() {
 	*x = IndexedStream{}
-	mi := &file_pkg_corepb_indexer_proto_msgTypes[13]
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -783,7 +945,7 @@ func (x *IndexedStream) String() string {
 func (*IndexedStream) ProtoMessage() {}
 
 func (x *IndexedStream) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_corepb_indexer_proto_msgTypes[13]
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -796,7 +958,7 @@ func (x *IndexedStream) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IndexedStream.ProtoReflect.Descriptor instead.
 func (*IndexedStream) Descriptor() ([]byte, []int) {
-	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{13}
+	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *IndexedStream) GetId() uint64 {
@@ -822,7 +984,7 @@ type Bitmap struct {
 
 func (x *Bitmap) Reset() {
 	*x = Bitmap{}
-	mi := &file_pkg_corepb_indexer_proto_msgTypes[14]
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -834,7 +996,7 @@ func (x *Bitmap) String() string {
 func (*Bitmap) ProtoMessage() {}
 
 func (x *Bitmap) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_corepb_indexer_proto_msgTypes[14]
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -847,7 +1009,7 @@ func (x *Bitmap) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Bitmap.ProtoReflect.Descriptor instead.
 func (*Bitmap) Descriptor() ([]byte, []int) {
-	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{14}
+	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *Bitmap) GetData() []byte {
@@ -870,7 +1032,7 @@ type IndexedChunk struct {
 
 func (x *IndexedChunk) Reset() {
 	*x = IndexedChunk{}
-	mi := &file_pkg_corepb_indexer_proto_msgTypes[15]
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -882,7 +1044,7 @@ func (x *IndexedChunk) String() string {
 func (*IndexedChunk) ProtoMessage() {}
 
 func (x *IndexedChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_corepb_indexer_proto_msgTypes[15]
+	mi := &file_pkg_corepb_indexer_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -895,7 +1057,7 @@ func (x *IndexedChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IndexedChunk.ProtoReflect.Descriptor instead.
 func (*IndexedChunk) Descriptor() ([]byte, []int) {
-	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{15}
+	return file_pkg_corepb_indexer_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *IndexedChunk) GetThrough() int64 {
@@ -950,7 +1112,16 @@ const file_pkg_corepb_indexer_proto_rawDesc = "" +
 	"\x04unit\x18\x01 \x01(\v2%.com.spiridonov.cowboy.corepb.UnitRefR\x04unit\x12D\n" +
 	"\astreams\x18\x02 \x03(\v2*.com.spiridonov.cowboy.corepb.StreamChunksR\astreams\")\n" +
 	"\x11AddChunksResponse\x12\x14\n" +
-	"\x05added\x18\x01 \x01(\x05R\x05added\"\xf3\x01\n" +
+	"\x05added\x18\x01 \x01(\x05R\x05added\"\xcd\x01\n" +
+	"\tUnitBatch\x129\n" +
+	"\x04unit\x18\x01 \x01(\v2%.com.spiridonov.cowboy.corepb.UnitRefR\x04unit\x12A\n" +
+	"\astreams\x18\x02 \x03(\v2'.com.spiridonov.cowboy.corepb.StreamDefR\astreams\x12B\n" +
+	"\x06chunks\x18\x03 \x03(\v2*.com.spiridonov.cowboy.corepb.StreamChunksR\x06chunks\"P\n" +
+	"\x0fAddUnitsRequest\x12=\n" +
+	"\x05units\x18\x01 \x03(\v2'.com.spiridonov.cowboy.corepb.UnitBatchR\x05units\"Z\n" +
+	"\x10AddUnitsResponse\x12#\n" +
+	"\rstreams_added\x18\x01 \x01(\x05R\fstreamsAdded\x12!\n" +
+	"\fchunks_added\x18\x02 \x01(\x05R\vchunksAdded\"\xf3\x01\n" +
 	"\x13SelectChunksRequest\x129\n" +
 	"\x04unit\x18\x01 \x01(\v2%.com.spiridonov.cowboy.corepb.UnitRefR\x04unit\x12A\n" +
 	"\bmatchers\x18\x02 \x03(\v2%.com.spiridonov.cowboy.corepb.MatcherR\bmatchers\x12\x19\n" +
@@ -991,7 +1162,7 @@ func file_pkg_corepb_indexer_proto_rawDescGZIP() []byte {
 	return file_pkg_corepb_indexer_proto_rawDescData
 }
 
-var file_pkg_corepb_indexer_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_pkg_corepb_indexer_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
 var file_pkg_corepb_indexer_proto_goTypes = []any{
 	(*StreamDef)(nil),            // 0: com.spiridonov.cowboy.corepb.StreamDef
 	(*KnownStreamsRequest)(nil),  // 1: com.spiridonov.cowboy.corepb.KnownStreamsRequest
@@ -1002,32 +1173,39 @@ var file_pkg_corepb_indexer_proto_goTypes = []any{
 	(*StreamChunks)(nil),         // 6: com.spiridonov.cowboy.corepb.StreamChunks
 	(*AddChunksRequest)(nil),     // 7: com.spiridonov.cowboy.corepb.AddChunksRequest
 	(*AddChunksResponse)(nil),    // 8: com.spiridonov.cowboy.corepb.AddChunksResponse
-	(*SelectChunksRequest)(nil),  // 9: com.spiridonov.cowboy.corepb.SelectChunksRequest
-	(*SelectedStream)(nil),       // 10: com.spiridonov.cowboy.corepb.SelectedStream
-	(*SelectChunksResponse)(nil), // 11: com.spiridonov.cowboy.corepb.SelectChunksResponse
-	(*UnitMeta)(nil),             // 12: com.spiridonov.cowboy.corepb.UnitMeta
-	(*IndexedStream)(nil),        // 13: com.spiridonov.cowboy.corepb.IndexedStream
-	(*Bitmap)(nil),               // 14: com.spiridonov.cowboy.corepb.Bitmap
-	(*IndexedChunk)(nil),         // 15: com.spiridonov.cowboy.corepb.IndexedChunk
-	(*UnitRef)(nil),              // 16: com.spiridonov.cowboy.corepb.UnitRef
-	(*Matcher)(nil),              // 17: com.spiridonov.cowboy.corepb.Matcher
+	(*UnitBatch)(nil),            // 9: com.spiridonov.cowboy.corepb.UnitBatch
+	(*AddUnitsRequest)(nil),      // 10: com.spiridonov.cowboy.corepb.AddUnitsRequest
+	(*AddUnitsResponse)(nil),     // 11: com.spiridonov.cowboy.corepb.AddUnitsResponse
+	(*SelectChunksRequest)(nil),  // 12: com.spiridonov.cowboy.corepb.SelectChunksRequest
+	(*SelectedStream)(nil),       // 13: com.spiridonov.cowboy.corepb.SelectedStream
+	(*SelectChunksResponse)(nil), // 14: com.spiridonov.cowboy.corepb.SelectChunksResponse
+	(*UnitMeta)(nil),             // 15: com.spiridonov.cowboy.corepb.UnitMeta
+	(*IndexedStream)(nil),        // 16: com.spiridonov.cowboy.corepb.IndexedStream
+	(*Bitmap)(nil),               // 17: com.spiridonov.cowboy.corepb.Bitmap
+	(*IndexedChunk)(nil),         // 18: com.spiridonov.cowboy.corepb.IndexedChunk
+	(*UnitRef)(nil),              // 19: com.spiridonov.cowboy.corepb.UnitRef
+	(*Matcher)(nil),              // 20: com.spiridonov.cowboy.corepb.Matcher
 }
 var file_pkg_corepb_indexer_proto_depIdxs = []int32{
-	16, // 0: com.spiridonov.cowboy.corepb.KnownStreamsRequest.unit:type_name -> com.spiridonov.cowboy.corepb.UnitRef
-	16, // 1: com.spiridonov.cowboy.corepb.AddStreamsRequest.unit:type_name -> com.spiridonov.cowboy.corepb.UnitRef
+	19, // 0: com.spiridonov.cowboy.corepb.KnownStreamsRequest.unit:type_name -> com.spiridonov.cowboy.corepb.UnitRef
+	19, // 1: com.spiridonov.cowboy.corepb.AddStreamsRequest.unit:type_name -> com.spiridonov.cowboy.corepb.UnitRef
 	0,  // 2: com.spiridonov.cowboy.corepb.AddStreamsRequest.streams:type_name -> com.spiridonov.cowboy.corepb.StreamDef
 	5,  // 3: com.spiridonov.cowboy.corepb.StreamChunks.chunks:type_name -> com.spiridonov.cowboy.corepb.ChunkRef
-	16, // 4: com.spiridonov.cowboy.corepb.AddChunksRequest.unit:type_name -> com.spiridonov.cowboy.corepb.UnitRef
+	19, // 4: com.spiridonov.cowboy.corepb.AddChunksRequest.unit:type_name -> com.spiridonov.cowboy.corepb.UnitRef
 	6,  // 5: com.spiridonov.cowboy.corepb.AddChunksRequest.streams:type_name -> com.spiridonov.cowboy.corepb.StreamChunks
-	16, // 6: com.spiridonov.cowboy.corepb.SelectChunksRequest.unit:type_name -> com.spiridonov.cowboy.corepb.UnitRef
-	17, // 7: com.spiridonov.cowboy.corepb.SelectChunksRequest.matchers:type_name -> com.spiridonov.cowboy.corepb.Matcher
-	5,  // 8: com.spiridonov.cowboy.corepb.SelectedStream.chunks:type_name -> com.spiridonov.cowboy.corepb.ChunkRef
-	10, // 9: com.spiridonov.cowboy.corepb.SelectChunksResponse.streams:type_name -> com.spiridonov.cowboy.corepb.SelectedStream
-	10, // [10:10] is the sub-list for method output_type
-	10, // [10:10] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	19, // 6: com.spiridonov.cowboy.corepb.UnitBatch.unit:type_name -> com.spiridonov.cowboy.corepb.UnitRef
+	0,  // 7: com.spiridonov.cowboy.corepb.UnitBatch.streams:type_name -> com.spiridonov.cowboy.corepb.StreamDef
+	6,  // 8: com.spiridonov.cowboy.corepb.UnitBatch.chunks:type_name -> com.spiridonov.cowboy.corepb.StreamChunks
+	9,  // 9: com.spiridonov.cowboy.corepb.AddUnitsRequest.units:type_name -> com.spiridonov.cowboy.corepb.UnitBatch
+	19, // 10: com.spiridonov.cowboy.corepb.SelectChunksRequest.unit:type_name -> com.spiridonov.cowboy.corepb.UnitRef
+	20, // 11: com.spiridonov.cowboy.corepb.SelectChunksRequest.matchers:type_name -> com.spiridonov.cowboy.corepb.Matcher
+	5,  // 12: com.spiridonov.cowboy.corepb.SelectedStream.chunks:type_name -> com.spiridonov.cowboy.corepb.ChunkRef
+	13, // 13: com.spiridonov.cowboy.corepb.SelectChunksResponse.streams:type_name -> com.spiridonov.cowboy.corepb.SelectedStream
+	14, // [14:14] is the sub-list for method output_type
+	14, // [14:14] is the sub-list for method input_type
+	14, // [14:14] is the sub-list for extension type_name
+	14, // [14:14] is the sub-list for extension extendee
+	0,  // [0:14] is the sub-list for field type_name
 }
 
 func init() { file_pkg_corepb_indexer_proto_init() }
@@ -1042,7 +1220,7 @@ func file_pkg_corepb_indexer_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_corepb_indexer_proto_rawDesc), len(file_pkg_corepb_indexer_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   16,
+			NumMessages:   19,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

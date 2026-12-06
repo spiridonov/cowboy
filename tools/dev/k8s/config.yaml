@@ -6,9 +6,11 @@ kind: ConfigMap
 metadata:
   name: cowboy-settings
 data:
-  INGESTER_SHARDS: "4"
-  STAGING_SHARDS: "2"
-  INDEXER_SHARDS: "2"
+  # powers of two. The Ingester shards carry the lines: about 20 to 30 MB/s each is what the first runs asked of them, and a node has a
+  # share of 3 / (the number of nodes) of every application's shards. 16 Ingester shards on 6 nodes are 8 replicas of them on a node.
+  INGESTER_SHARDS: "32"
+  STAGING_SHARDS: "8"
+  INDEXER_SHARDS: "4"
   IDSERVICE_SHARDS: "2"
 
   # the active-stream limits (DESIGN.md 5.3): the limit of a tenant without one of its own (0 is none), tenant=limit pairs separated by
@@ -17,14 +19,24 @@ data:
   TENANT_STREAM_LIMITS: ""
   PARTITION_STREAMS: "100000"
 
+  # The Distributor, which runs in the gateway: it cuts its buffer into staging objects when the buffer holds DISTRIBUTOR_FLUSH_BYTES (bytes
+  # of lines) or is DISTRIBUTOR_FLUSH_INTERVAL old, into DISTRIBUTOR_OBJECTS_PER_FLUSH objects written in parallel (a power of two). A push
+  # is acknowledged when its object is registered, so the interval is most of what a push waits (DESIGN.md D33, D34). 128 MiB is the size
+  # DESIGN.md 8 sizes the cell with: a gateway takes 200 MB/s there, and the interval ends first. With a smaller size a gateway that takes
+  # more than that in an interval cuts sooner, and makes more objects, more registrations and more slice reads (R2). A change needs a
+  # restart of the gateways.
+  DISTRIBUTOR_FLUSH_BYTES: "134217728"
+  DISTRIBUTOR_FLUSH_INTERVAL: "250ms"
+  DISTRIBUTOR_OBJECTS_PER_FLUSH: "1"
+
   # how long a stream's run lasts, and how long a node serves flushed lines from its disk before the chunks answer
   FLUSH_MAX_AGE: "10s"
   LOCAL_RETAIN: "10s"
 
   # The object store: an S3 bucket, here the SeaweedFS of s3.yaml. For Amazon S3 or another store, take s3.yaml out of kustomization.yaml and
   # set these (S3_ENDPOINT empty is Amazon S3; S3_INSECURE "false" is TLS; S3_REGION the bucket's) and put the keys of the store in the
-  # s3-credentials secret (README.md).
-  S3_ENDPOINT: "s3:8333"
+  # cowboy-s3-credentials secret (README.md).
+  S3_ENDPOINT: "cowboy-s3:8333"
   S3_BUCKET: "cowboy"
   S3_REGION: ""
   S3_PREFIX: ""
@@ -32,6 +44,7 @@ data:
   S3_CREATE_BUCKET: "true"
 
   # The nodes, which the bootstrap job writes into the cluster config and the nodes and the gateway find each other by: the names of the
-  # pods of the StatefulSet in nodes.yaml and its headless service. There are three, in three zones.
-  MONSTERA_NODES: "cowboy-node-0.cowboy-nodes:9000,cowboy-node-1.cowboy-nodes:9000,cowboy-node-2.cowboy-nodes:9000"
-  NODES: "cowboy-node-0=cowboy-node-0.cowboy-nodes:9000=zone-a cowboy-node-1=cowboy-node-1.cowboy-nodes:9000=zone-b cowboy-node-2=cowboy-node-2.cowboy-nodes:9000=zone-c"
+  # pods of the StatefulSet in nodes.yaml and its headless service, in three zones. Do not edit the two lines: ./nodes.sh N writes them
+  # and the replicas of the StatefulSet.
+  MONSTERA_NODES: "cowboy-node-0.cowboy-nodes:9000,cowboy-node-1.cowboy-nodes:9000,cowboy-node-2.cowboy-nodes:9000,cowboy-node-3.cowboy-nodes:9000,cowboy-node-4.cowboy-nodes:9000,cowboy-node-5.cowboy-nodes:9000,cowboy-node-6.cowboy-nodes:9000,cowboy-node-7.cowboy-nodes:9000,cowboy-node-8.cowboy-nodes:9000,cowboy-node-9.cowboy-nodes:9000,cowboy-node-10.cowboy-nodes:9000,cowboy-node-11.cowboy-nodes:9000"
+  NODES: "cowboy-node-0=cowboy-node-0.cowboy-nodes:9000=zone-a cowboy-node-1=cowboy-node-1.cowboy-nodes:9000=zone-b cowboy-node-2=cowboy-node-2.cowboy-nodes:9000=zone-c cowboy-node-3=cowboy-node-3.cowboy-nodes:9000=zone-a cowboy-node-4=cowboy-node-4.cowboy-nodes:9000=zone-b cowboy-node-5=cowboy-node-5.cowboy-nodes:9000=zone-c cowboy-node-6=cowboy-node-6.cowboy-nodes:9000=zone-a cowboy-node-7=cowboy-node-7.cowboy-nodes:9000=zone-b cowboy-node-8=cowboy-node-8.cowboy-nodes:9000=zone-c cowboy-node-9=cowboy-node-9.cowboy-nodes:9000=zone-a cowboy-node-10=cowboy-node-10.cowboy-nodes:9000=zone-b cowboy-node-11=cowboy-node-11.cowboy-nodes:9000=zone-c"

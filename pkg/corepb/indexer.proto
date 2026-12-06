@@ -71,6 +71,27 @@ message AddChunksResponse {
   int32 added = 1;
 }
 
+// UnitBatch is what a flush adds to one unit: the streams the unit may not know yet, with their labels (a stream it knows is left as it is,
+// as AddStreams does), and the chunks, which are registered after them. The streams of the batch need not be listed for the chunks to be.
+message UnitBatch {
+  UnitRef unit = 1;
+  repeated StreamDef streams = 2;
+  repeated StreamChunks chunks = 3;
+}
+
+// AddUnits adds the streams and the chunks of many units, all of them units of the shard the request is sent to, as one update: what a flush
+// of a few thousand runs does is a commit of the shard, not one or two for each tenant. The whole request is applied or none of it. A unit
+// outside the shard's range, a chunk of a stream the unit does not know (and the batch does not define), or a bad chunk refuses all.
+message AddUnitsRequest {
+  repeated UnitBatch units = 1;
+}
+
+message AddUnitsResponse {
+  // How many streams were new to their units, and how many chunks.
+  int32 streams_added = 1;
+  int32 chunks_added = 2;
+}
+
 // SelectChunks returns, for each stream of the unit that matches the selector, the chunks that
 // overlap [start_ns, end_ns], oldest first. The answer comes in pages: a page ends after the stream
 // that brings it to `limit` chunks, so the chunks of a stream are never split across pages, and the

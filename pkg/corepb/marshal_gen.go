@@ -82,6 +82,32 @@ func (m *AddStreamsResponse) MarshalBinary() (data []byte, err error) {
 	return m.MarshalVT()
 }
 
+// AddUnitsRequest
+
+var _ encoding.BinaryMarshaler = (*AddUnitsRequest)(nil)
+var _ encoding.BinaryUnmarshaler = (*AddUnitsRequest)(nil)
+
+func (m *AddUnitsRequest) UnmarshalBinary(data []byte) error {
+	return m.UnmarshalVT(data)
+}
+
+func (m *AddUnitsRequest) MarshalBinary() (data []byte, err error) {
+	return m.MarshalVT()
+}
+
+// AddUnitsResponse
+
+var _ encoding.BinaryMarshaler = (*AddUnitsResponse)(nil)
+var _ encoding.BinaryUnmarshaler = (*AddUnitsResponse)(nil)
+
+func (m *AddUnitsResponse) UnmarshalBinary(data []byte) error {
+	return m.UnmarshalVT(data)
+}
+
+func (m *AddUnitsResponse) MarshalBinary() (data []byte, err error) {
+	return m.MarshalVT()
+}
+
 // AdoptSlicesRequest
 
 var _ encoding.BinaryMarshaler = (*AdoptSlicesRequest)(nil)
@@ -1041,6 +1067,19 @@ func (m *TouchedStream) UnmarshalBinary(data []byte) error {
 }
 
 func (m *TouchedStream) MarshalBinary() (data []byte, err error) {
+	return m.MarshalVT()
+}
+
+// UnitBatch
+
+var _ encoding.BinaryMarshaler = (*UnitBatch)(nil)
+var _ encoding.BinaryUnmarshaler = (*UnitBatch)(nil)
+
+func (m *UnitBatch) UnmarshalBinary(data []byte) error {
+	return m.UnmarshalVT(data)
+}
+
+func (m *UnitBatch) MarshalBinary() (data []byte, err error) {
 	return m.MarshalVT()
 }
 

@@ -472,9 +472,13 @@ func TestTheReplicaPartAndTheLeaderPartRunTogether(t *testing.T) {
 	ownReads, ownWrites := newTally(r.ing), newTally(r.ing)
 	r.push(fiveStreams()[:3]...)
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = w.RunReplica(ctx, ownReads) }()
-	go func() { _ = w.RunLeader(ctx, ownWrites) }()
+	var parts sync.WaitGroup
+	// both parts end before the test does: the rig closes the cores' store when the test is over, and a part that is still in a call then
+	// reads from a closed database
+	defer func() { cancel(); parts.Wait() }()
+	parts.Add(2)
+	go func() { defer parts.Done(); _ = w.RunReplica(ctx, ownReads) }()
+	go func() { defer parts.Done(); _ = w.RunLeader(ctx, ownWrites) }()
 	require.Eventually(t, func() bool { return w.Following() && w.Leading() }, 5*time.Second, 5*time.Millisecond)
 	require.Eventually(t, func() bool { return len(r.slicesOf(r.shards[0])) == 1 }, 5*time.Second, 5*time.Millisecond, "the leader adopted the object")
 	require.Eventually(t, func() bool { return w.LocalSlices() == 1 }, 5*time.Second, 5*time.Millisecond, "and the replica downloaded it")

@@ -24,7 +24,7 @@ func refRuns(p Params, k Key, w *world) []Run {
 	for _, sl := range w.slices {
 		for _, wr := range sl.recs {
 			if wr.k == k {
-				recs = append(recs, rec{sl.seq, sl.at, int64(len(encode(sl.seq, wr.es)))})
+				recs = append(recs, rec{sl.seq, sl.at, recordSize(sl.seq, wr.es)})
 			}
 		}
 	}
@@ -233,13 +233,10 @@ func pickParams(rng *rand.Rand) Params {
 	maxAges := []time.Duration{3 * ms, 7 * ms, 25 * ms, 40 * ms, 100 * ms}
 	windows := []time.Duration{30 * ms, 70 * ms, 110 * ms, 200 * ms}
 	targetBytes := []int64{1, 400, 1500, 6000, 1 << 40}
-	// a block of a chunk, in which nothing is measured, or small ones, in which every run is measured several times
-	blockBytes := []int64{0, 120, 700}
 	return Params{
 		MaxAge:      maxAges[rng.Intn(len(maxAges))],
 		Window:      windows[rng.Intn(len(windows))],
 		TargetBytes: targetBytes[rng.Intn(len(targetBytes))],
-		BlockBytes:  blockBytes[rng.Intn(len(blockBytes))],
 	}
 }
 

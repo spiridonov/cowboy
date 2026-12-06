@@ -420,8 +420,8 @@ func ageOrWindowEnd(p Params, recs []trec, run Run) string {
 func TestASizeCutClosesTheRunAfterTheRecordThatReachesTargetBytes(t *testing.T) {
 	k := Key{"t", 1}
 	lines := es(100, 3, "x") // every record is the same, whatever its sequence number
-	size := int64(len(encode(1, lines)))
-	require.EqualValues(t, size, len(encode(1_000_000, lines)))
+	size := recordSize(1, lines)
+	require.EqualValues(t, size, recordSize(1_000_000, lines))
 	for per := int64(1); per <= 4; per++ {
 		for _, delta := range []int64{-1, 0, 1} {
 			// TargetBytes is the size of per records, or a byte less, or a byte more

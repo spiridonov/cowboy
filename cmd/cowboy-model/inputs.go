@@ -57,7 +57,7 @@ type Inputs struct {
 
 	BucketBits int // key bucket bits of a staging object (4.4): 6 to 16
 
-	DistributorFlushBytes float64 // a staging object is cut at this many raw bytes (DESIGN.md 8 assumes 128 MiB; the prototype default is 8 MiB)
+	DistributorFlushBytes float64 // a staging object is cut at this many raw bytes (DESIGN.md 8 assumes 128 MiB, the default of the prototype's Distributor)
 	// ObjectsPerFlush is how many objects a Distributor cuts each buffer into, by key range (a power of two; 0 or 1 is one object), and
 	// writes in parallel. Each is smaller, so it is written faster, and an Ingester shard reads only the object or objects that overlap
 	// its range, so with at most as many as there are shards the slice GETs do not change. It costs PUTs, registrations and deletes.

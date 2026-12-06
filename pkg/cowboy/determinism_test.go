@@ -23,7 +23,7 @@ import (
 //
 // Two ways to make the runs predictable:
 //
-//   - By size. Every record of every stream is the same number of bytes, ChunkTargetBytes is two and a half of them, and FlushMaxAge
+//   - By size. Every record of every stream costs about the same number of bytes (46: the snappy of its 56 bytes), ChunkTargetBytes is two and a half of them, and FlushMaxAge
 //     is far longer than the test, so a run is exactly three records, whatever the timing. That makes the expected chunks a
 //     function of the input alone, and a single-replica system gives the reference to compare with.
 //   - By time. A small FlushMaxAge and pushes spread over several moments: where the cuts fall depends on the timing, so the
@@ -49,7 +49,7 @@ func detLine(stream, batch, j int) string {
 
 // detBatch pushes batch p: every stream gets two lines of 20 bytes, one second apart, 100 s after the lines of the batch before.
 // The record of a stream in a slice is then 70 bytes: 8 of sequence number, 1 of count, 1 of body length, 4 of checksum, and 56 of
-// body (9+1+20 for the first entry, 5+1+20 for the second).
+// body (9+1+20 for the first entry, 5+1+20 for the second), and costs a run about 46 bytes, which is what snappy makes of them.
 func (h *harness) detBatch(p int) {
 	h.t.Helper()
 	var ss []pushStream
@@ -81,7 +81,7 @@ const detSelector = `{app=~"svc-.*"}`
 // bySize makes a run exactly detRunLen records of detBatch, and a FlushMaxAge that outlasts the test, so nothing but the size
 // closes a run and the clock is not needed.
 func bySize(c *Config) {
-	c.Worker.ChunkTargetBytes = 175
+	c.Worker.ChunkTargetBytes = 115
 	c.Worker.FlushMaxAge = 1000 * time.Hour
 }
 

@@ -7,7 +7,7 @@ package stagingservice
 // collide even when they reuse the same table prefix byte.
 //
 // Only the primary tables (objects, marks, deletable) are snapshot sections. The pending
-// index is a secondary index, rebuilt by the write path of the marks table when a snapshot is
+// index and its heads are secondary, rebuilt by the write path of the marks table when a snapshot is
 // restored.
 //
 // 0x00 to 0x05 are not in use and are not to be reused: the layout that numbered the objects
@@ -26,4 +26,7 @@ var (
 	// tablePrefixPending is the pending index: a row (block, path) for every block of the key
 	// space in which an object has needed keys that are not adopted (index).
 	tablePrefixPending = []byte{0x09}
+	// tablePrefixPendingHeads holds, for each block, where the live rows of the pending index start (derived, with the index: see
+	// pendingHead).
+	tablePrefixPendingHeads = []byte{0x0a}
 )

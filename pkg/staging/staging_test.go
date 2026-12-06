@@ -157,7 +157,7 @@ func TestHeaderLayout(t *testing.T) {
 	for _, bits := range allBits() {
 		ss := randomStreams(40, int64(bits))
 		o := buildObject(t, bits, ss, nil)
-		require.Equal(t, "CPB2", string(o.Data[:4]))
+		require.Equal(t, "CPB4", string(o.Data[:4]))
 		require.EqualValues(t, bits, o.Data[4], "the byte after the magic is the bits")
 		require.EqualValues(t, len(o.Groups), binary.BigEndian.Uint32(o.Data[5:9]))
 		hdrLen := int64(9 + 14*len(o.Groups))
@@ -248,13 +248,13 @@ func TestDeterministicAndMergesSameStream(t *testing.T) {
 	b := NewBuilder(sharding.DefaultKeyBucketBits)
 	id := ids.Hash("{a=\"b\"}")
 	k := sharding.ByStream("t", id, 32)
-	b.Add("t", id, k, []Entry{{1, "a"}})
-	b.Add("t", id, k, []Entry{{2, "b"}})
+	b.Add("t", id, k, []Entry{{Ts: 1, Line: "a"}})
+	b.Add("t", id, k, []Entry{{Ts: 2, Line: "b"}})
 	o, _ := b.Finish()
 	ss, err := Decode(o.Data[o.Groups[0].Offset:])
 	require.NoError(t, err)
 	require.Len(t, ss, 1)
-	require.Equal(t, []Entry{{1, "a"}, {2, "b"}}, ss[0].Entries)
+	require.Equal(t, []Entry{{Ts: 1, Line: "a"}, {Ts: 2, Line: "b"}}, ss[0].Entries)
 }
 
 // The same input gives the same bytes, however it is added, at every width.
@@ -295,7 +295,7 @@ func TestDecodeRejectsCorruption(t *testing.T) {
 		require.Error(t, err, "truncated at %d", cut)
 	}
 	bad := append([]byte(nil), body...)
-	bad[frameHeader+3] ^= 0xff
+	bad[len(bad)-1] ^= 0xff // a byte of the body of the last record: its checksum does not match
 	_, err := Decode(bad)
 	require.Error(t, err)
 	// a frame that claims an absurd size must not allocate it
@@ -329,11 +329,11 @@ func TestReadHeader(t *testing.T) {
 	o := buildObject(t, 10, randomStreams(30, 1), nil)
 
 	t.Run("bad magic", func(t *testing.T) {
-		for _, data := range [][]byte{nil, {}, []byte("nope"), []byte("CPB2"), []byte("CPB2\x0a\x00\x00\x00"), bytes.Repeat([]byte{0}, 64), []byte("XPB2" + string(o.Data[4:]))} {
+		for _, data := range [][]byte{nil, {}, []byte("nope"), []byte("CPB4"), []byte("CPB3\x0a\x00\x00\x00"), bytes.Repeat([]byte{0}, 64), []byte("XPB3" + string(o.Data[4:]))} {
 			_, _, err := ReadHeader(data)
 			require.Error(t, err)
 		}
-		for _, magic := range []string{"cpb2", "CPB3", "CPB0", "CPB\x00", "PB2\x00"} {
+		for _, magic := range []string{"cpb3", "CPB3", "CPB0", "CPB\x00", "PB3\x00"} {
 			bad := append([]byte(magic), o.Data[4:]...)
 			_, _, err := ReadHeader(bad)
 			require.Error(t, err, "magic %q", magic)

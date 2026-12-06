@@ -1,0 +1,79 @@
+# The dev cluster at the size DESIGN.md section 8 gives profile A (5 GB/s of pushes): 24 nodes, 24 gateways and an object store in pieces.
+# In tools/dev/k8s:
+#
+#   ./nodes.sh 24                         and in config.yaml INGESTER_SHARDS "64", STAGING_SHARDS "16", INDEXER_SHARDS "8" (a node holds 8 replicas
+#                                         of the Ingester shards, as it does on 12 nodes with 32)
+#   OVERLAY=../k8s-overlays/five-gbps ./up.sh
+#   PARALLELISM=75 K6_CPU=7 VUS=1200 RATE=1600 INSTANCES=128 DURATION=200s ./load.sh      # 75 k6 pods: 5.9 GB/s (README.md)
+#
+# It builds on fast-s3 (volumes of its own for the object store) and adds s3-scaled.yaml: SeaweedFS as a master and a filer, volume servers and
+# S3 gateways, because one SeaweedFS process took 17 cores at 2.8 GB/s and its PUTs went from 12 ms to 325 ms. The requests are what the pods
+# used at 5.9 GB/s (README.md): a node 12 cores, a gateway 3.5. At most two nodes and two gateways go on a machine (a gateway takes 250 MB/s in,
+# and the machine's network card is shared), and the filer is not on a machine of a node or a gateway. The generator is the largest part of the footprint: a k6 pod takes 7 cores for
+# its 77 MB/s.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../fast-s3
+  - s3-scaled.yaml
+labels: # the pieces of the object store in s3-scaled.yaml are Cowboy's too (the base puts the label on its own objects)
+  - pairs:
+      app.kubernetes.io/part-of: cowboy-dev
+    includeSelectors: false
+    includeTemplates: true
+commonAnnotations:
+  karpenter.sh/do-not-disrupt: "true"
+patches:
+  - target: {kind: StatefulSet, name: cowboy-node}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/cpu
+        value: "10"
+      # at most two nodes on a machine (their network and their bursts, on a shared machine)
+      - op: add
+        path: /spec/template/spec/topologySpreadConstraints
+        value: [{maxSkew: 2, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, labelSelector: {matchLabels: {app: cowboy-node}}}]
+  - target: {kind: Deployment, name: cowboy-gateway}
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 24
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/cpu
+        value: "3"
+      # at most two gateways on a machine: a gateway takes 200 MB/s in, and the machine's network card is shared
+      - op: add
+        path: /spec/template/spec/topologySpreadConstraints
+        value: [{maxSkew: 2, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, labelSelector: {matchLabels: {app: cowboy-gateway}}}]
+  # the object store: the S3 gateways of SeaweedFS (the cowboy-s3 Deployment, which the nodes and the gateways reach by its Service), over the
+  # filer and the volume servers of s3-scaled.yaml
+  - target: {kind: Deployment, name: cowboy-s3}
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 6
+      - op: replace
+        path: /spec/strategy
+        value: {type: RollingUpdate}
+      - op: replace
+        path: /spec/template/spec/containers/0/args
+        value: [s3, "-filer=cowboy-s3-backend:8888", -port=8333]
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value: {requests: {cpu: "4", memory: 2Gi}, limits: {memory: 8Gi}}
+      - op: remove
+        path: /spec/template/spec/containers/0/volumeMounts
+      - op: replace
+        path: /spec/template/spec/volumes
+        value: []
+      # not before the filer, a volume server and the master agree: a fid is assigned
+      - op: add
+        path: /spec/template/spec/initContainers
+        value:
+          - name: wait-for-backend
+            image: chrislusf/seaweedfs:4.56
+            command: ["/bin/sh", "-c"]
+            args: ["until wget -qO- http://cowboy-s3-backend:9333/dir/assign | grep -q fid; do echo waiting for the volume servers; sleep 2; done; until wget -qO- http://cowboy-s3-backend:8888/ >/dev/null; do echo waiting for the filer; sleep 2; done"]
+      - op: add
+        path: /spec/template/spec/topologySpreadConstraints
+        value: [{maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, labelSelector: {matchLabels: {app: cowboy-s3}}}]

@@ -168,7 +168,13 @@ func (m *Memory) List(_ context.Context, prefix string) ([]string, error) {
 // ---- filesystem ----
 
 // FS is a Bucket backed by a directory.
-type FS struct{ root string }
+type FS struct {
+	root string
+	// NoSync leaves out the fsync of an object before it is renamed into place. S3 does not make a client wait for a disk, so a dev cluster
+	// whose directory stands for a bucket spends the IOPS of its volume on what a bucket would not charge it for; an object that was
+	// not synced can be lost in a crash of the machine, which a bucket's objects cannot.
+	NoSync bool
+}
 
 // NewFS returns a bucket rooted at dir, creating it if needed.
 func NewFS(dir string) (*FS, error) {
@@ -208,10 +214,12 @@ func (f *FS) Put(_ context.Context, key string, data []byte) error {
 		cleanup()
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return err
+	if !f.NoSync {
+		if err := tmp.Sync(); err != nil {
+			_ = tmp.Close()
+			cleanup()
+			return err
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		cleanup()

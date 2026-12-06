@@ -46,6 +46,14 @@ func (f *flakyIndexer) AddChunks(ctx context.Context, req *corepb.AddChunksReque
 	return f.IndexerClientApi.AddChunks(ctx, req, opts...)
 }
 
+// AddUnits is what a flush registers its chunks with, and fails like AddChunks does.
+func (f *flakyIndexer) AddUnits(ctx context.Context, req *corepb.AddUnitsRequest, shardID string, opts ...mrpc.CallOption) (*corepb.AddUnitsResponse, error) {
+	if f.failAddChunks.Add(-1) >= 0 {
+		return nil, errors.New("injected AddUnits failure")
+	}
+	return f.IndexerClientApi.AddUnits(ctx, req, shardID, opts...)
+}
+
 // deleteFailBucket fails Delete while fail is set.
 type deleteFailBucket struct {
 	objstore.Bucket
@@ -217,8 +225,10 @@ func newRigWith(t *testing.T, o rigOpts, tune func(*IngesterWorkerConfig)) *rig 
 	}, nil)
 	shards, _ := capture.Shards()
 	stagingShards, _ := stagingCapture.Shards()
+	var indexerCapture topology.Capture
 	idx := coreapis.NewIndexerNonclusteredStub(2, &coreapis.IndexerNonclusteredApplicationCoresFactory{
 		CowboyIndexerCoreFactoryFunc: func(id string, lo, hi cluster.ShardKey) coreapis.CowboyIndexerCoreApi {
+			indexerCapture.Add(id, lo, hi)
 			return coreapis.NewCowboyIndexerValidatingCore(indexer.NewCore(ns.DB, ns.Prefix(id), lo, hi))
 		},
 	}, nil)
@@ -232,7 +242,7 @@ func newRigWith(t *testing.T, o rigOpts, tune func(*IngesterWorkerConfig)) *rig 
 	}
 	for _, i := range workerShards {
 		sh := shards[i]
-		cfg := IngesterWorkerConfig{Shard: sh, Ingester: ing, Indexer: idx, Staging: stg, StagingLayout: r.stagingLayout, IdService: idsvc, Bucket: r.bucket,
+		cfg := IngesterWorkerConfig{Shard: sh, Ingester: ing, Indexer: idx, IndexerLayout: &indexerCapture, Staging: stg, StagingLayout: r.stagingLayout, IdService: idsvc, Bucket: r.bucket,
 			LocalRetain: time.Hour, ChunkTargetBytes: 1 << 40, FlushMaxAge: testMaxAge, FlushWindow: testWindow, Dir: filepath.Join(t.TempDir(), sh.ID)}
 		if tune != nil {
 			tune(&cfg)
@@ -583,7 +593,7 @@ func TestARunIsFlushedWhenItIsAChunkOrItsAgeIsOver(t *testing.T) {
 	r.push(item{"t", map[string]string{"a": "1"}, []staging.Entry{se(0, "tiny")}})
 	r.syncAll()
 	require.Zero(t, r.flushOnce(), "too small, and the run is not over")
-	r.push(item{"t", map[string]string{"a": "1"}, []staging.Entry{se(1, string(make([]byte, 200)))}})
+	r.push(item{"t", map[string]string{"a": "1"}, []staging.Entry{se(1, noise(200, "z"))}})
 	r.syncAll()
 	require.Equal(t, 1, r.flushOnce(), "now the run holds a chunk's worth: it is cut at once, though its age is far from over")
 	sl := r.slicesOf(r.shards[0])
@@ -791,7 +801,7 @@ func TestAThickStreamFlushesOftenAndAThinOneInOneLargerChunk(t *testing.T) {
 	thin := map[string]string{"app": "thin"}
 	for i := 0; i < 3; i++ {
 		r.push(
-			item{"t", thick, []staging.Entry{se(int64(i*10), strings.Repeat("t", 600))}},
+			item{"t", thick, []staging.Entry{se(int64(i*10), noise(600, "t"))}},
 			item{"t", thin, []staging.Entry{se(int64(i*10), fmt.Sprintf("thin line %d", i))}},
 		)
 		r.syncAll()
@@ -825,8 +835,8 @@ func TestASliceWaitsForAnOlderSlice(t *testing.T) {
 		c.ChunkTargetBytes = 500
 		c.FlushMaxAge = 1000 * time.Second
 	})
-	r.push(item{"t", map[string]string{"app": "thin"}, []staging.Entry{se(0, "old thin line")}}, item{"t", map[string]string{"app": "thick"}, []staging.Entry{se(0, strings.Repeat("a", 600))}})
-	r.push(item{"t", map[string]string{"app": "thick"}, []staging.Entry{se(10, strings.Repeat("b", 600))}})
+	r.push(item{"t", map[string]string{"app": "thin"}, []staging.Entry{se(0, "old thin line")}}, item{"t", map[string]string{"app": "thick"}, []staging.Entry{se(0, noise(600, "a"))}})
+	r.push(item{"t", map[string]string{"app": "thick"}, []staging.Entry{se(10, noise(600, "b"))}})
 	r.syncAll()
 	require.Equal(t, 2, r.flushOnce(), "the thick stream, a run in each slice")
 	require.Len(t, r.slicesOf(r.shards[0]), 2, "slice 2 holds only flushed lines, and still waits for slice 1")
@@ -846,9 +856,9 @@ func TestTheFinalizedPrefixMayEndInsideAFlushedRun(t *testing.T) {
 	})
 	thick := map[string]string{"app": "thick"}
 	thin := map[string]string{"app": "thin"}
-	r.push(item{"t", thick, []staging.Entry{se(0, strings.Repeat("a", 300))}})
+	r.push(item{"t", thick, []staging.Entry{se(0, noise(300, "a"))}})
 	r.syncAll()
-	r.push(item{"t", thick, []staging.Entry{se(1, strings.Repeat("b", 300))}}, item{"t", thin, []staging.Entry{se(1, "a thin line")}})
+	r.push(item{"t", thick, []staging.Entry{se(1, noise(300, "b"))}}, item{"t", thin, []staging.Entry{se(1, "a thin line")}})
 	r.syncAll()
 	require.Equal(t, 1, r.flushOnce(), "the thick run, slices 1 and 2: the thin run is open")
 	st, err := r.workers[0].localStore()
@@ -882,9 +892,9 @@ func TestTheFinalizedPrefixDoesNotDependOnTheLinesOfAFlushedRunBeingOnTheDisk(t 
 	})
 	thick := map[string]string{"app": "thick"}
 	thin := map[string]string{"app": "thin"}
-	r.push(item{"t", thick, []staging.Entry{se(0, strings.Repeat("a", 300))}})
+	r.push(item{"t", thick, []staging.Entry{se(0, noise(300, "a"))}})
 	r.syncAll()
-	r.push(item{"t", thick, []staging.Entry{se(1, strings.Repeat("b", 300))}}, item{"t", thin, []staging.Entry{se(1, "a thin line")}})
+	r.push(item{"t", thick, []staging.Entry{se(1, noise(300, "b"))}}, item{"t", thin, []staging.Entry{se(1, "a thin line")}})
 	r.syncAll()
 	require.Equal(t, 1, r.flushOnce(), "the thick run, slices 1 and 2")
 	require.Len(t, r.slicesOf(r.shards[0]), 1, "slice 1 is finalized")
@@ -894,7 +904,7 @@ func TestTheFinalizedPrefixDoesNotDependOnTheLinesOfAFlushedRunBeingOnTheDisk(t 
 		r.syncAll()
 	}
 	st := mustStore(t, r.workers[0])
-	require.Len(t, filesUnder(t, st.Dir()), 1, "the lines of the thick run are off the disk, the thin stream's are not")
+	require.Equal(t, 1, st.Stats().Streams, "the lines of the thick run are off the disk, the thin stream's are not")
 	require.Zero(t, r.flushOnce())
 	sl := r.slicesOf(r.shards[0])
 	require.Len(t, sl, 1, "and slice 2 is still not finalized: the thin run has lines in it")

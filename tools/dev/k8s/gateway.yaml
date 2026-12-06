@@ -3,15 +3,15 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: gateway
-  labels: {app: gateway}
+  name: cowboy-gateway
+  labels: {app: cowboy-gateway}
 spec:
-  replicas: 1
+  replicas: 2 # a Distributor takes about 200 MB/s (DESIGN.md 8); one gateway used 1.4 cores for 126 MB/s of protobuf pushes
   selector:
-    matchLabels: {app: gateway}
+    matchLabels: {app: cowboy-gateway}
   template:
     metadata:
-      labels: {app: gateway}
+      labels: {app: cowboy-gateway}
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "2112"
@@ -59,13 +59,18 @@ spec:
                 --max-streams-per-tenant="$MAX_STREAMS_PER_TENANT" \
                 --tenant-stream-limit="$TENANT_STREAM_LIMITS" \
                 --partition-streams="$PARTITION_STREAMS" \
-                --flush-max-age="$FLUSH_MAX_AGE"
+                --flush-max-age="$FLUSH_MAX_AGE" \
+                --distributor-flush-bytes="$DISTRIBUTOR_FLUSH_BYTES" \
+                --distributor-flush-interval="$DISTRIBUTOR_FLUSH_INTERVAL" \
+                --distributor-objects-per-flush="$DISTRIBUTOR_OBJECTS_PER_FLUSH" \
+                --pprof-listen-addr=:6060
           envFrom:
             - configMapRef: {name: cowboy-settings}
-            - secretRef: {name: s3-credentials}
+            - secretRef: {name: cowboy-s3-credentials}
           ports:
             - {name: http, containerPort: 3100}
             - {name: metrics, containerPort: 2112}
+            - {name: pprof, containerPort: 6060} # the Go profiler
           readinessProbe:
             httpGet: {path: /ready, port: 3100}
             periodSeconds: 5
@@ -76,10 +81,10 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: gateway
-  labels: {app: gateway}
+  name: cowboy-gateway
+  labels: {app: cowboy-gateway}
 spec:
-  selector: {app: gateway}
+  selector: {app: cowboy-gateway}
   ports:
     - {name: http, port: 3100, targetPort: http}
     - {name: metrics, port: 2112, targetPort: metrics}

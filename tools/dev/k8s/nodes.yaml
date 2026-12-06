@@ -1,5 +1,6 @@
-# The three Monstera nodes: every core and every shard on all three, replicated over Raft, each node in a zone of its own (zone-a, -b, -c,
-# by the number of the pod; they are logical zones, not those of the cloud). The pods find each other by the names of the headless service,
+# The Monstera nodes (nodes.sh sets how many, three at least; the default here is twelve): every shard is replicated over Raft on three of
+# them, chosen at random when the cluster config is made, so with more than three nodes a node holds some of the shards and not all. A
+# node is in zone-a, -b or -c by the number of its pod modulo three (logical zones, not those of the cloud). The pods find each other by the names of the headless service,
 # which exist before the pods are ready: the bootstrap job reaches nodes that are not provisioned yet.
 #
 # A node can be restarted, one at a time: it replays the Raft log and skips what its cores already hold (DESIGN.md M8). There are no
@@ -24,7 +25,7 @@ metadata:
   labels: {app: cowboy-node}
 spec:
   serviceName: cowboy-nodes
-  replicas: 3 # the cluster config has three nodes: this is not a setting
+  replicas: 12 # set by nodes.sh, with NODES in config.yaml: this is not a setting of its own
   podManagementPolicy: Parallel
   selector:
     matchLabels: {app: cowboy-node}
@@ -41,7 +42,7 @@ spec:
         runAsUser: 10001
         fsGroup: 10001
       affinity:
-        podAntiAffinity: # three nodes of the cluster on three machines, where the cluster has them
+        podAntiAffinity: # the nodes on different machines of the Kubernetes cluster, where it has them
           preferredDuringSchedulingIgnoredDuringExecution:
             - weight: 100
               podAffinityTerm:
@@ -66,11 +67,10 @@ spec:
           command: ["/bin/sh", "-c"]
           args:
             - |
-              case "${HOSTNAME##*-}" in
+              case `expr "${HOSTNAME##*-}" % 3` in
                 0) zone=zone-a ;;
                 1) zone=zone-b ;;
-                2) zone=zone-c ;;
-                *) echo "the cluster config has three nodes" >&2; exit 1 ;;
+                *) zone=zone-c ;;
               esac
               exec cowboy run node \
                 --data-dir=/data \
@@ -90,14 +90,16 @@ spec:
                 --tenant-stream-limit="$TENANT_STREAM_LIMITS" \
                 --partition-streams="$PARTITION_STREAMS" \
                 --flush-max-age="$FLUSH_MAX_AGE" \
-                --local-retain="$LOCAL_RETAIN"
+                --local-retain="$LOCAL_RETAIN" \
+                --pprof-listen-addr=:6060
           imagePullPolicy: Always
           envFrom:
             - configMapRef: {name: cowboy-settings}
-            - secretRef: {name: s3-credentials}
+            - secretRef: {name: cowboy-s3-credentials}
           ports:
             - {name: monstera, containerPort: 9000}
             - {name: metrics, containerPort: 2112}
+            - {name: pprof, containerPort: 6060} # the Go profiler: kubectl port-forward pod/cowboy-node-0 6060:6060
           readinessProbe:
             tcpSocket: {port: 9000}
             periodSeconds: 5
@@ -111,6 +113,9 @@ spec:
         name: data
       spec:
         accessModes: [ReadWriteOnce]
-        # storageClassName: the default class of the cluster unless set here
+        # The default class of dev-us-east-0 is gp3 at 125 MB/s, which a node fills at about 80 MB/s of pushes (README.md, "The volumes are
+        # the first limit"); faster-dont-retain is gp3 at 250 MB/s and 4000 IOPS, and Delete frees the volumes with the claims. A claim
+        # template cannot change in place: a new class needs ./down.sh and ./up.sh.
+        storageClassName: faster-dont-retain
         resources:
           requests: {storage: 50Gi}

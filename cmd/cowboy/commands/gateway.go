@@ -16,12 +16,14 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/spiridonov/cowboy/pkg/cowboy"
+	"github.com/spiridonov/cowboy/pkg/distributor"
 	"github.com/spiridonov/cowboy/pkg/server/loki"
 )
 
 var gatewayCmdCfg struct {
 	httpListenAddr       string
 	prometheusListenAddr string
+	pprofListenAddr      string
 	nodes                monsteraNodesFlags
 	zone                 string
 	system               systemFlags
@@ -49,8 +51,10 @@ var gatewayCmd = &cobra.Command{
 
 		// Metrics
 		loki.RegisterMetrics(prometheus.DefaultRegisterer)
+		distributor.RegisterMetrics(prometheus.DefaultRegisterer)
 		metricsSrv := metrics.NewMetricsServer(gatewayCmdCfg.prometheusListenAddr)
 		metricsSrv.Start()
+		stopPprof := startPprof(gatewayCmdCfg.pprofListenAddr, baseLogger)
 
 		// Node discovery + polling config provider: the gateway learns the cluster
 		// config from the cluster itself and refreshes as the topology changes.
@@ -106,6 +110,7 @@ var gatewayCmd = &cobra.Command{
 		monsteraClient.Stop()
 		adminClient.Close()
 		metricsSrv.Stop()
+		stopPprof()
 		baseLogger.Info("Exiting")
 	},
 }
@@ -114,6 +119,7 @@ func init() {
 	runCmd.AddCommand(gatewayCmd)
 
 	gatewayCmd.PersistentFlags().StringVarP(&gatewayCmdCfg.httpListenAddr, "http-listen-addr", "", ":3100", "HTTP API bind address")
+	addPprofFlag(gatewayCmd, &gatewayCmdCfg.pprofListenAddr)
 	gatewayCmd.PersistentFlags().StringVarP(&gatewayCmdCfg.prometheusListenAddr, "prometheus-listen-addr", "", ":2112", "Prometheus metrics bind address")
 
 	addMonsteraNodesFlags(gatewayCmd, &gatewayCmdCfg.nodes)

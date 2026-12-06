@@ -14,12 +14,14 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/spiridonov/cowboy/pkg/cowboy"
+	"github.com/spiridonov/cowboy/pkg/distributor"
 	"github.com/spiridonov/cowboy/pkg/server/loki"
 )
 
 var singleNodeCmdCfg struct {
 	httpListenAddr       string
 	prometheusListenAddr string
+	pprofListenAddr      string
 	system               systemFlags
 	log                  logFlags
 }
@@ -42,8 +44,10 @@ var singleNodeCmd = &cobra.Command{
 
 		// Metrics
 		loki.RegisterMetrics(prometheus.DefaultRegisterer)
+		distributor.RegisterMetrics(prometheus.DefaultRegisterer)
 		metricsSrv := metrics.NewMetricsServer(singleNodeCmdCfg.prometheusListenAddr)
 		metricsSrv.Start()
+		stopPprof := startPprof(singleNodeCmdCfg.pprofListenAddr, baseLogger)
 
 		cfg, err := sf.config()
 		if err != nil {
@@ -79,6 +83,7 @@ var singleNodeCmd = &cobra.Command{
 		}
 		sys.Stop()
 		metricsSrv.Stop()
+		stopPprof()
 		baseLogger.Info("Exiting")
 	},
 }
@@ -87,6 +92,7 @@ func init() {
 	runCmd.AddCommand(singleNodeCmd)
 
 	singleNodeCmd.PersistentFlags().StringVarP(&singleNodeCmdCfg.httpListenAddr, "http-listen-addr", "", ":3100", "HTTP API bind address")
+	addPprofFlag(singleNodeCmd, &singleNodeCmdCfg.pprofListenAddr)
 	singleNodeCmd.PersistentFlags().StringVarP(&singleNodeCmdCfg.prometheusListenAddr, "prometheus-listen-addr", "", ":2112", "Prometheus metrics bind address")
 
 	addSystemFlags(singleNodeCmd, &singleNodeCmdCfg.system)

@@ -175,7 +175,7 @@ func finish(acc map[string][]chunk.Entry, qu Query) []Stream {
 		for _, e := range chunk.SortDedup(es) {
 			keep := true
 			for _, f := range qu.Filters {
-				if !f.Keep(e.Line) {
+				if !f.Keep(e.Line, e.Meta) {
 					keep = false
 					break
 				}

@@ -16,11 +16,13 @@ import (
 
 	"github.com/spiridonov/cowboy/pkg/coreapis"
 	"github.com/spiridonov/cowboy/pkg/cowboy"
+	"github.com/spiridonov/cowboy/pkg/localstore"
 	"github.com/spiridonov/cowboy/pkg/nodestore"
 )
 
 var nodeCmdCfg struct {
 	prometheusListenAddr  string
+	pprofListenAddr       string
 	monsteraListenAddress string
 	nodes                 monsteraNodesFlags
 	zone                  string
@@ -39,8 +41,10 @@ var nodeCmd = &cobra.Command{
 		// Metrics
 		monstera.RegisterMetrics(prometheus.DefaultRegisterer)
 		coreapis.RegisterMetrics(prometheus.DefaultRegisterer)
+		localstore.RegisterMetrics(prometheus.DefaultRegisterer)
 		metricsSrv := metrics.NewMetricsServer(nodeCmdCfg.prometheusListenAddr)
 		metricsSrv.Start()
+		stopPprof := startPprof(nodeCmdCfg.pprofListenAddr, baseLogger)
 
 		// Shared Badger store for the application cores, with a node-local registry
 		// handing out a stable prefix per replica
@@ -120,6 +124,7 @@ var nodeCmd = &cobra.Command{
 				monsteraServer.Stop()
 				dataStore.Close()
 				metricsSrv.Stop()
+				stopPprof()
 			case <-ctx.Done():
 			}
 			cleanupDone.Done()
@@ -146,6 +151,7 @@ var nodeCmd = &cobra.Command{
 func init() {
 	runCmd.AddCommand(nodeCmd)
 
+	addPprofFlag(nodeCmd, &nodeCmdCfg.pprofListenAddr)
 	nodeCmd.PersistentFlags().StringVarP(&nodeCmdCfg.prometheusListenAddr, "prometheus-listen-addr", "", ":2112", "Prometheus metrics bind address")
 	nodeCmd.PersistentFlags().StringVarP(&nodeCmdCfg.monsteraListenAddress, "monstera-listen-addr", "", ":9000", "Monstera gRPC bind address")
 

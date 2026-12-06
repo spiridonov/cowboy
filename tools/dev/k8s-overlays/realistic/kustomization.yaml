@@ -1,0 +1,36 @@
+# The dev cluster for the realistic load test (README.md, "The realistic load"): the cell of a large production cluster's size, 2 GB/s of lines of
+# about 770 B in millions of streams, on 12 nodes. In tools/dev/k8s:
+#
+#   ./nodes.sh 12                         and in config.yaml INGESTER_SHARDS "32", STAGING_SHARDS "8", INDEXER_SHARDS "4", IDSERVICE_SHARDS "8", and
+#                                         the stream limits of the big tenants (cd ../loadgen && go run ./cmd/tenantlimits)
+#   OVERLAY=../k8s-overlays/realistic ./up.sh
+#   LOAD=realistic PARALLELISM=26 K6_CPU=4 VUS=1200 MBPS=77 TOTAL_STREAMS=2000000 DURATION=15m ./load.sh
+#
+# It builds on five-gbps (the object store in pieces, placement, the requests of the nodes and gateways) at half the size, and gives the nodes
+# volumes that hold a run's lines for the flush age (real text compresses far less than the first load test's lines did).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../five-gbps
+patches:
+  - target: {kind: Deployment, name: cowboy-gateway}
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 12
+  - target: {kind: Deployment, name: cowboy-s3}
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 4
+  - target: {kind: Deployment, name: cowboy-s3-volume}
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 4
+  # a claim template cannot change in place: a new size needs ./down.sh and ./up.sh
+  - target: {kind: StatefulSet, name: cowboy-node}
+    patch: |-
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 200Gi

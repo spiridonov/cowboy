@@ -974,6 +974,31 @@ func (a *CowboyIndexerCoreAdapter) Update(index uint64, rpcReqBytes []byte, log 
 			}
 			rpcResp.Data = methodRespBytes
 		}
+	case 3:
+		rpcMethodsTotal.WithLabelValues(a.nodeId, "CowboyIndexer", "AddUnits", a.shardId, a.replicaId).Inc()
+		defer measureSince(rpcMethodDuration.WithLabelValues(a.nodeId, "CowboyIndexer", "AddUnits", a.shardId, a.replicaId), t1)
+
+		methodReq := corepb.AddUnitsRequest{}
+		err := methodReq.UnmarshalBinary(rpcReq.Data)
+		if err != nil {
+			return nil, err
+		}
+		methodResp, err := a.cowboyIndexerCore.AddUnits(&AddUnitsRequest{
+			Index:   index,
+			Now:     rpcReq.Now,
+			Payload: &methodReq,
+		}, log)
+		if err != nil {
+			return nil, err
+		}
+		rpcResp.Error = methodResp.ApplicationError
+		if methodResp.Payload != nil {
+			methodRespBytes, err := methodResp.Payload.MarshalBinary()
+			if err != nil {
+				return nil, err
+			}
+			rpcResp.Data = methodRespBytes
+		}
 	default:
 		return nil, fmt.Errorf("no matching handlers")
 	}

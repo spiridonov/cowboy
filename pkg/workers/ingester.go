@@ -36,6 +36,10 @@ type IngesterWorkerConfig struct {
 	Shard    topology.Shard
 	Ingester coreapis.IngesterClientApi
 	Indexer  coreapis.IndexerClientApi
+	// IndexerLayout lists the Indexer shards, ordered by key range: a flush registers the chunks of all the units that have one in a few
+	// requests, one for each shard that holds some of the units (AddUnits). Nil means the Indexer has one shard, which its client lists
+	// (topology.Sole).
+	IndexerLayout topology.Layout
 	// Staging is the StagingService client. Its methods but RegisterObject take the ID of the shard to call. Nil means the
 	// worker neither polls nor reports.
 	Staging coreapis.StagingServiceClientApi
@@ -119,10 +123,10 @@ func (c *IngesterWorkerConfig) defaults() {
 		c.AppendConcurrency = min(8, runtime.GOMAXPROCS(0))
 	}
 	if c.SyncInterval == 0 {
-		c.SyncInterval = 100 * time.Millisecond
+		c.SyncInterval = 250 * time.Millisecond
 	}
 	if c.FlushInterval == 0 {
-		c.FlushInterval = time.Second
+		c.FlushInterval = 5 * time.Second
 	}
 	if c.TickInterval == 0 {
 		c.TickInterval = time.Second
@@ -229,7 +233,14 @@ type IngesterWorker struct {
 	// closed ends when the loops have ended and the local store, if it was opened, is closed: what Stop waits for, for a while
 	closed    chan struct{}
 	closeOnce sync.Once
-	opened    atomic.Bool
+	// trustPuts: the flushes since this worker became the leader have all succeeded, so what a flush puts is not in the bucket already and
+	// is not looked for (uploader.check). It is false at the start, and after a flush that failed.
+	trustPuts atomic.Bool
+	// indexed is the streams that the Indexer is known to have in each unit, as far as this worker has told it: a stream of it need not be defined
+	// again with its chunks (the flush holds flushMu when it uses it).
+	indexed     map[unit]map[uint64]struct{}
+	indexedSize int
+	opened      atomic.Bool
 
 	// how many recent reads this replica has answered
 	recentReads atomic.Int64
@@ -301,9 +312,40 @@ func (w *IngesterWorker) RunReplica(ctx context.Context, core coreapis.IngesterC
 
 	var wg sync.WaitGroup
 	w.loop(ctx, &wg, w.cfg.SyncInterval, "sync", w.SyncSlicesOnce)
+	w.loop(ctx, &wg, mergeInterval, "merge", w.MergeOnce)
 	<-ctx.Done()
 	if !waitFor(&wg, leaderStopGrace) {
 		w.cfg.Logger.Warn("the replica's loop did not end in time: a call of its does not return", "shard", w.cfg.Shard.ID, "grace", leaderStopGrace)
+	}
+	return nil
+}
+
+// mergeInterval is how often the replica looks for segments of its local store to join.
+const mergeInterval = time.Second
+
+// maxMergesPerLook bounds the merges one look does, so that a store that has fallen behind catches up without holding the others.
+const maxMergesPerLook = 4
+
+// MergeOnce joins segments of the local store that are due to be (a few at most), which keeps the number of places a stream's records are
+// in low, for the flush, which reads a run from them. Only the leader flushes, so only the leader merges: a follower's records stay in the
+// segments they were sealed in, which a read of them (a recent one) can do with, and a follower that becomes the leader starts merging
+// then. That is two thirds of the merging, which is a read and a write of every byte for each level, that a cell does not do.
+func (w *IngesterWorker) MergeOnce(ctx context.Context) error {
+	if !w.Leading() {
+		return nil
+	}
+	st, err := w.localStore()
+	if err != nil {
+		return err
+	}
+	for i := 0; i < maxMergesPerLook && ctx.Err() == nil; i++ {
+		did, err := st.Merge()
+		if err != nil {
+			return fmt.Errorf("merge local store: %w", err)
+		}
+		if !did {
+			break
+		}
 	}
 	return nil
 }
@@ -379,6 +421,7 @@ func (w *IngesterWorker) RunLeader(ctx context.Context, core coreapis.IngesterCl
 	}
 	w.leading.Add(1)
 	defer w.leading.Add(-1)
+	w.trustPuts.Store(false) // the leader before this one may have put chunks that it did not get to register
 
 	var wg sync.WaitGroup
 	w.loop(ctx, &wg, w.cfg.SyncInterval, "poll", w.PollOnce)
@@ -446,6 +489,9 @@ func (w *IngesterWorker) Stop() {
 		w.wg.Wait()
 		w.runWG.Wait()
 		w.closeOnce.Do(func() {
+			// A loop that was given up on and returns later must not open the store of a worker that has stopped, and nothing would
+			// close it: taking the once here either waits for an open that is in progress, or ends the opens for good.
+			w.storeOnce.Do(func() { w.storeErr = errWorkerStopped })
 			if w.opened.Load() && w.store != nil {
 				_ = w.store.Close()
 			}
@@ -463,6 +509,9 @@ func (w *IngesterWorker) Stop() {
 
 // pollPage is how many objects one ListPending returns.
 const pollPage = 200
+
+// errWorkerStopped is what the local store of a worker that has stopped says to a loop that outlived the stop.
+var errWorkerStopped = errors.New("ingester worker: stopped")
 
 // errNoStagingLayout is what a worker that has a StagingService client and no layout of the service says.
 var errNoStagingLayout = errors.New("ingester worker: StagingLayout is required when Staging is set")
@@ -701,6 +750,10 @@ func (w *IngesterWorker) syncSlices(ctx context.Context) error {
 	if err := w.downloadTodo(ctx, st); err != nil {
 		return err
 	}
+	// what waits in memory goes to a segment when it has waited long enough: one write for all the streams (localstore, segment.go)
+	if _, err := st.SealDue(); err != nil {
+		return fmt.Errorf("seal local store: %w", err)
+	}
 	if _, _, err := st.Compact(clock, retain, w.cfg.CompactFiles); err != nil {
 		return fmt.Errorf("compact local store: %w", err)
 	}
@@ -882,18 +935,19 @@ func (w *IngesterWorker) deliver(ctx context.Context, shards []topology.Shard, r
 	return acked, errs
 }
 
-// fetched is a slice that has been read from the object store and made ready to append: decoded, cut to this shard's streams, with
-// their labels known and, for the streams that the store had no entry for when it was read, the progress the core holds.
+// fetched is a slice that has been read from the object store and made ready to append: cut to this shard's streams, with their labels
+// known and, for the streams that the store had no entry for when it was read, the progress the core holds.
 type fetched struct {
 	info   *corepb.SliceInfo
 	recs   []fetchedRecord
 	floors map[localstore.Key]uint64
 }
 
-// fetchedRecord is the lines of one stream in one slice.
+// fetchedRecord is the lines of one stream in one slice, as the staging object has them: a record (package record), a stretch of the bytes
+// of the slice, which no line has been read out of.
 type fetchedRecord struct {
-	key     localstore.Key
-	entries []chunk.Entry
+	key localstore.Key
+	rec []byte
 }
 
 // downloadTodo downloads the slices of w.todo, in order. Up to DownloadConcurrency slices are fetched at once (fetch), which is where
@@ -962,12 +1016,13 @@ func (w *IngesterWorker) downloadTodo(ctx context.Context, st *localstore.Store)
 	return nil
 }
 
-// fetch reads one slice's byte range and decodes it. A slice covers a whole range of buckets, which after a split can be wider than
-// this shard: the lines of streams outside the shard belong to a sibling and are dropped here. It does not change the store, so any
-// number of slices can be fetched at once, in any order. The streams that the store has no entry for are looked up with the progress the
-// core holds for them, which has to be read after the listing that named the slice (it is, the fetch runs in the sync that listed it
-// or a later one) and before the first line of the stream is appended. The number is a place a stream may start at, and an older one
-// than the apply would read only makes a replica cut runs that were flushed already (apply, and DESIGN.md 5.5).
+// fetch reads one slice's byte range and cuts it into the records of the streams. A slice covers a whole range of buckets, which after a split
+// can be wider than this shard: the lines of streams outside the shard belong to a sibling and are dropped here. It does not change the store,
+// so any number of slices can be fetched at once, in any order. The lines are not read: each stream's record, which the Distributor made, is
+// kept as it is. The streams that the store has no entry for are looked up with the progress the core holds for them, which has to be read
+// after the listing that named the slice (it is, the fetch runs in the sync that listed it or a later one) and before the first line of the
+// stream is appended. The number is a place a stream may start at, and an older one than the apply would read only makes a replica cut runs
+// that were flushed already (apply, and DESIGN.md 5.5).
 func (w *IngesterWorker) fetch(ctx context.Context, st *localstore.Store, info *corepb.SliceInfo) (*fetched, error) {
 	raw, err := w.cfg.Bucket.GetRange(ctx, info.ObjectPath, info.Offset, info.Length)
 	if err != nil {
@@ -976,40 +1031,35 @@ func (w *IngesterWorker) fetch(ctx context.Context, st *localstore.Store, info *
 	if int64(len(raw)) != info.Length {
 		return nil, fmt.Errorf("short read of %s: %d of %d bytes", info.ObjectPath, len(raw), info.Length)
 	}
-	all, err := staging.Decode(raw)
-	if err != nil {
+	f := &fetched{info: info}
+	if err := staging.Walk(raw, func(tenant string, id ids.StreamID, rec []byte) error {
+		if w.cfg.Shard.Contains(sharding.ByStream(tenant, id, w.cfg.KeyBits)) {
+			f.recs = append(f.recs, fetchedRecord{localstore.Key{Tenant: tenant, ID: id}, rec})
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	data := all[:0]
-	for _, sd := range all {
-		if w.cfg.Shard.Contains(sharding.ByStream(sd.Tenant, sd.ID, w.cfg.KeyBits)) {
-			data = append(data, sd)
-		}
+	keys := make([]localstore.Key, len(f.recs))
+	for i, r := range f.recs {
+		keys[i] = r.key
 	}
-	if err := w.resolveLabels(ctx, data); err != nil {
+	if err := w.resolveLabels(ctx, keys); err != nil {
 		return nil, err
 	}
-	f := &fetched{info: info, recs: make([]fetchedRecord, 0, len(data))}
-	for _, sd := range data {
-		es := make([]chunk.Entry, len(sd.Entries))
-		for i, e := range sd.Entries {
-			es[i] = chunk.Entry{Ts: e.Ts, Line: e.Line}
-		}
-		f.recs = append(f.recs, fetchedRecord{localstore.Key{Tenant: sd.Tenant, ID: sd.ID}, es})
-	}
-	var keys []localstore.Key
-	for _, r := range f.recs {
-		if !st.Has(r.key) {
-			keys = append(keys, r.key)
+	var unseen []localstore.Key
+	for _, k := range keys {
+		if !st.Has(k) {
+			unseen = append(unseen, k)
 		}
 	}
-	if len(keys) > 0 {
-		floors, err := w.streamFloors(ctx, keys)
+	if len(unseen) > 0 {
+		floors, err := w.streamFloors(ctx, unseen)
 		if err != nil {
 			return nil, err
 		}
-		f.floors = make(map[localstore.Key]uint64, len(keys))
-		for i, k := range keys {
+		f.floors = make(map[localstore.Key]uint64, len(unseen))
+		for i, k := range unseen {
 			f.floors[k] = floors[i]
 		}
 	}
@@ -1058,7 +1108,7 @@ func (w *IngesterWorker) appendAll(st *localstore.Store, f *fetched) error {
 	n := min(w.cfg.AppendConcurrency, len(f.recs))
 	if n <= 1 {
 		for _, r := range f.recs {
-			if err := st.Append(r.key, f.info.Seq, f.info.AdoptedAt, r.entries); err != nil {
+			if err := st.AppendRecord(r.key, f.info.Seq, f.info.AdoptedAt, r.rec); err != nil {
 				return err
 			}
 		}
@@ -1078,7 +1128,7 @@ func (w *IngesterWorker) appendAll(st *localstore.Store, f *fetched) error {
 					return
 				}
 				r := f.recs[i]
-				if err := st.Append(r.key, f.info.Seq, f.info.AdoptedAt, r.entries); err != nil {
+				if err := st.AppendRecord(r.key, f.info.Seq, f.info.AdoptedAt, r.rec); err != nil {
 					errs[g] = err
 					failed.Store(true)
 					return
@@ -1129,7 +1179,7 @@ func (w *IngesterWorker) streamFloors(ctx context.Context, keys []localstore.Key
 func floorOf(through, finalized uint64) uint64 { return max(through, finalized) }
 
 // resolveLabels fetches the labels of streams the cache does not know yet from the IdService.
-func (w *IngesterWorker) resolveLabels(ctx context.Context, data []staging.StreamData) error {
+func (w *IngesterWorker) resolveLabels(ctx context.Context, data []localstore.Key) error {
 	need := map[string][]uint64{}
 	w.mu.RLock()
 	for _, sd := range data {
@@ -1289,7 +1339,7 @@ func (w *IngesterWorker) QueryRecent(ctx context.Context, req *corepb.QueryRecen
 		es = chunk.SortDedup(es)
 		rs := &corepb.RecentStream{Id: uint64(id), Labels: pl.canon}
 		for i, e := range es {
-			size := len(e.Line) + 16
+			size := len(e.Line) + len(e.Meta) + 16
 			// cut the page before an entry that does not fit, but never inside a timestamp and never before the first entry
 			if used > 0 && used+size > budget && (i == 0 || e.Ts != es[i-1].Ts) {
 				if i > 0 {
@@ -1298,7 +1348,7 @@ func (w *IngesterWorker) QueryRecent(ctx context.Context, req *corepb.QueryRecen
 				resp.NextCursor = recentCursor{id: id, ts: e.Ts}.encode()
 				return resp, nil
 			}
-			rs.Entries = append(rs.Entries, &corepb.RecentEntry{Ts: e.Ts, Line: e.Line})
+			rs.Entries = append(rs.Entries, &corepb.RecentEntry{Ts: e.Ts, Line: e.Line, Meta: []byte(e.Meta)})
 			used += size
 		}
 		resp.Streams = append(resp.Streams, rs)
@@ -1325,7 +1375,7 @@ func (w *IngesterWorker) Query(ctx context.Context, tenant string, ms []*corepb.
 				order = append(order, r.ID)
 			}
 			for _, e := range rs.Entries {
-				r.Entries = append(r.Entries, chunk.Entry{Ts: e.Ts, Line: e.Line})
+				r.Entries = append(r.Entries, chunk.Entry{Ts: e.Ts, Line: e.Line, Meta: string(e.Meta)})
 			}
 		}
 		if len(resp.NextCursor) == 0 {
@@ -1451,6 +1501,11 @@ const chunkLimitFactor = 4
 // uploader puts objects with a bounded number of requests at a time. The flush builds a chunk, hands it over and goes on, so
 // memory holds one stream and the uploads in flight, not the whole flush. The first failure stops everything.
 type uploader struct {
+	// check: look for a chunk in the bucket before it is put, and do not put one that is there. A chunk is named by its content, so a chunk that is
+	// there is the one to put; that is what a replica that flushes what another did, or the same one after a failure, finds. The look is a
+	// request for every chunk, of which there are thousands a second, so it is made only when what a flush does may have been done already:
+	// by a flush that failed, or by a leader that came before this one.
+	check  bool
 	bucket objstore.Bucket
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -1460,9 +1515,9 @@ type uploader struct {
 	first  error
 }
 
-func newUploader(ctx context.Context, bucket objstore.Bucket) *uploader {
+func newUploader(ctx context.Context, bucket objstore.Bucket, check bool) *uploader {
 	ctx, cancel := context.WithCancel(ctx)
-	return &uploader{bucket: bucket, ctx: ctx, cancel: cancel, sem: make(chan struct{}, putConcurrency)}
+	return &uploader{check: check, bucket: bucket, ctx: ctx, cancel: cancel, sem: make(chan struct{}, putConcurrency)}
 }
 
 // put starts uploading an object, waiting for a free slot first. It returns the first failure so far, if any.
@@ -1476,10 +1531,10 @@ func (u *uploader) put(key string, data []byte) error {
 	go func() {
 		defer u.wg.Done()
 		defer func() { <-u.sem }()
-		// the key comes from the content, so an object that is there is the one to put: a replica that flushes what another did, or
-		// the same replica after a failure, does not pay for the PUT again
-		if n, err := u.bucket.Size(u.ctx, key); err == nil && n == int64(len(data)) {
-			return
+		if u.check {
+			if n, err := u.bucket.Size(u.ctx, key); err == nil && n == int64(len(data)) {
+				return
+			}
 		}
 		if err := u.bucket.Put(u.ctx, key, data); err != nil {
 			u.once.Do(func() { u.first = fmt.Errorf("put %s: %w", key, err); u.cancel() })
@@ -1520,9 +1575,10 @@ type flushedStream struct {
 func (w *IngesterWorker) flushRuns(ctx context.Context, st *localstore.Store, runs []localstore.Run, clock int64) (int, error) {
 	var done []localstore.Run
 	units := map[unit][]flushedStream{}
-	up := newUploader(ctx, w.cfg.Bucket)
+	up := newUploader(ctx, w.cfg.Bucket, !w.trustPuts.Load())
 	fail := func(err error) (int, error) {
-		_ = up.wait() // chunks that are up and registered nowhere are orphans, and a repeated flush writes them again
+		w.trustPuts.Store(false) // what this flush put may be in the bucket when the next one comes
+		_ = up.wait()            // chunks that are up and registered nowhere are orphans, and a repeated flush writes them again
 		return 0, err
 	}
 	for _, r := range runs {
@@ -1541,10 +1597,19 @@ func (w *IngesterWorker) flushRuns(ctx context.Context, st *localstore.Store, ru
 		if !ok {
 			return fail(fmt.Errorf("labels of stream %d are not resolved", r.Key.ID))
 		}
-		byWindow := map[int64][]chunk.Entry{}
+		// the lines are in one window, nearly always (a run never holds the records of two): then they need no sorting into windows
+		lo, hi := es[0].Ts, es[0].Ts
 		for _, e := range es {
-			win := ids.WindowOfNanos(e.Ts)
-			byWindow[win] = append(byWindow[win], e)
+			lo, hi = min(lo, e.Ts), max(hi, e.Ts)
+		}
+		byWindow := map[int64][]chunk.Entry{}
+		if wlo := ids.WindowOfNanos(lo); wlo == ids.WindowOfNanos(hi) {
+			byWindow[wlo] = es
+		} else {
+			for _, e := range es {
+				win := ids.WindowOfNanos(e.Ts)
+				byWindow[win] = append(byWindow[win], e)
+			}
 		}
 		windows := make([]int64, 0, len(byWindow))
 		for win := range byWindow {
@@ -1570,28 +1635,22 @@ func (w *IngesterWorker) flushRuns(ctx context.Context, st *localstore.Store, ru
 		done = append(done, r)
 	}
 	if err := up.wait(); err != nil {
+		w.trustPuts.Store(false)
 		return 0, err
 	}
-	order := make([]unit, 0, len(units))
-	for u := range units {
-		order = append(order, u)
-	}
-	sort.Slice(order, func(i, j int) bool {
-		if order[i].tenant != order[j].tenant {
-			return order[i].tenant < order[j].tenant
-		}
-		return order[i].window < order[j].window
-	})
-	for _, u := range order {
-		if err := w.register(ctx, u, units[u]); err != nil {
-			return 0, err
-		}
+	if err := w.register(ctx, units); err != nil {
+		w.trustPuts.Store(false)
+		return 0, err
 	}
 	if err := w.recordProgress(ctx, done); err != nil {
+		w.trustPuts.Store(false)
 		return 0, err
 	}
 	for _, r := range done {
 		st.MarkFlushed(r, clock)
+	}
+	if len(done) > 0 {
+		w.trustPuts.Store(true)
 	}
 	return len(done), nil
 }
@@ -1623,69 +1682,171 @@ func (w *IngesterWorker) recordProgress(ctx context.Context, done []localstore.R
 	return nil
 }
 
-// register tells the Indexer about chunks that are in the object store: the streams the unit does not know yet, with their
-// labels, and then the chunks. Every step is idempotent.
-func (w *IngesterWorker) register(ctx context.Context, u unit, streams []flushedStream) error {
-	ux := &corepb.UnitRef{Tenant: u.tenant, Window: u.window, Bucket: 0, Key: uint32(sharding.ByUnit(u.tenant, u.window, 0))}
+// indexerShards lists the Indexer shards.
+func (w *IngesterWorker) indexerShards() ([]topology.Shard, error) {
+	layout := w.cfg.IndexerLayout
+	if layout == nil {
+		layout = topology.Sole(w.cfg.Indexer.ListShards, topology.IndexerApp)
+	}
+	shards, err := layout.Shards()
+	if err != nil {
+		return nil, fmt.Errorf("list indexer shards: %w", err)
+	}
+	if len(shards) == 0 {
+		return nil, errors.New("the indexer layout lists no shards")
+	}
+	return shards, nil
+}
 
-	// the streams the unit lacks, with their labels, asking about at most MaxObjectStreams IDs at a time
-	var defs []*corepb.StreamDef
-	for lo := 0; lo < len(streams); lo += corepb.MaxObjectStreams {
-		part := streams[lo:min(lo+corepb.MaxObjectStreams, len(streams))]
-		ids64 := make([]uint64, len(part))
-		for i, fs := range part {
-			ids64[i] = fs.id
-		}
-		kr, err := w.cfg.Indexer.KnownStreams(ctx, &corepb.KnownStreamsRequest{Unit: ux, Ids: ids64})
-		if err != nil {
-			return err
-		}
-		for i, known := range kr.Known {
-			if !known {
-				defs = append(defs, &corepb.StreamDef{Id: part[i].id, Labels: part[i].labels})
-			}
+// maxIndexedStreams bounds what the worker remembers of the streams it has told the Indexer about: past it the memory is dropped, and the
+// streams are defined again with their next chunks, which the Indexer takes as it takes them the first time.
+const maxIndexedStreams = 4_000_000
+
+// maxUnitsRequestBytes bounds a request to the Indexer, which is one update of one shard (about 1 MiB at the most).
+const maxUnitsRequestBytes = 512 << 10
+
+// register tells the Indexer about the chunks that are in the object store, and the streams they belong to that the Indexer may not know: one
+// AddUnits for every Indexer shard that holds a unit of the flush (or several, if they would be too large), not a request or two for each unit.
+// A stream that this worker has told the Indexer about is not defined again. Every step is idempotent. If the Indexer says a stream is unknown
+// (it was told once, and has lost it) the memory is dropped and the flush goes through again with every stream defined.
+func (w *IngesterWorker) register(ctx context.Context, units map[unit][]flushedStream) error {
+	err := w.registerOnce(ctx, units)
+	var appErr *mrpc.Error
+	if errors.As(err, &appErr) && errorContext(appErr, "reason") == "unknown_stream" {
+		w.indexed, w.indexedSize = nil, 0
+		err = w.registerOnce(ctx, units)
+	}
+	return err
+}
+
+// errorContext is the value an application error carries under a key.
+func errorContext(e *mrpc.Error, key string) string {
+	for _, c := range e.Context {
+		if c.Key == key {
+			return c.Value
 		}
 	}
-	// in batches that fit an update: at most MaxBatch streams and about 512 KiB of labels
-	for len(defs) > 0 {
-		n, size := 0, 0
-		for n < len(defs) && n < corepb.MaxBatch && size < 512<<10 {
-			size += len(defs[n].Labels) + 16
-			n++
-		}
-		if _, err := w.cfg.Indexer.AddStreams(ctx, &corepb.AddStreamsRequest{Unit: ux, Streams: defs[:n]}); err != nil {
-			return err
-		}
-		defs = defs[n:]
-	}
+	return ""
+}
 
-	// the chunks, at most MaxBatch of them per update
-	req := &corepb.AddChunksRequest{Unit: ux}
-	count := 0
-	send := func() error {
-		if count == 0 {
+func (w *IngesterWorker) registerOnce(ctx context.Context, units map[unit][]flushedStream) error {
+	shards, err := w.indexerShards()
+	if err != nil {
+		return err
+	}
+	order := make([]unit, 0, len(units))
+	for u := range units {
+		order = append(order, u)
+	}
+	sort.Slice(order, func(i, j int) bool {
+		if order[i].tenant != order[j].tenant {
+			return order[i].tenant < order[j].tenant
+		}
+		return order[i].window < order[j].window
+	})
+
+	// A request is one update of a shard: it holds at most MaxBatch streams and chunks and about maxUnitsRequestBytes. The units of a shard go
+	// into it until it is full; a unit that is too big for what is left goes on in the next one (the core takes a unit twice, in order).
+	type pending struct {
+		req   *corepb.AddUnitsRequest
+		bytes int
+		items int
+		cur   *corepb.UnitBatch // the batch of the unit being added, in req
+		curU  unit
+		told  map[unit][]uint64 // the streams that this request defines
+	}
+	byShard := map[string]*pending{}
+	var shardOrder []string
+	newPending := func() *pending { return &pending{req: &corepb.AddUnitsRequest{}, told: map[unit][]uint64{}} }
+	send := func(shard string, p *pending) error {
+		if len(p.req.Units) == 0 {
 			return nil
 		}
-		if _, err := w.cfg.Indexer.AddChunks(ctx, req); err != nil {
+		if _, err := w.cfg.Indexer.AddUnits(ctx, p.req, shard); err != nil {
 			return err
 		}
-		req, count = &corepb.AddChunksRequest{Unit: ux}, 0
-		return nil
-	}
-	for _, fs := range streams {
-		for rest := fs.chunks; len(rest) > 0; {
-			n := min(len(rest), corepb.MaxBatch-count)
-			req.Streams = append(req.Streams, &corepb.StreamChunks{Id: fs.id, Chunks: rest[:n]})
-			count += n
-			rest = rest[n:]
-			if count == corepb.MaxBatch {
-				if err := send(); err != nil {
-					return err
+		for u, ids64 := range p.told {
+			m := w.indexed[u]
+			if m == nil {
+				if w.indexed == nil {
+					w.indexed = map[unit]map[uint64]struct{}{}
+				}
+				m = map[uint64]struct{}{}
+				w.indexed[u] = m
+			}
+			for _, id := range ids64 {
+				if _, ok := m[id]; !ok {
+					m[id] = struct{}{}
+					w.indexedSize++
 				}
 			}
 		}
+		return nil
 	}
-	return send()
+	// room makes a place in the shard's request for a part of a unit that has items and size, sending the request first if it is full
+	room := func(shard string, u unit, key uint32, items, size int) (*pending, error) {
+		p := byShard[shard]
+		if p == nil {
+			p = newPending()
+			byShard[shard] = p
+			shardOrder = append(shardOrder, shard)
+		}
+		if p.items > 0 && (p.items+items > corepb.MaxBatch || p.bytes+size > maxUnitsRequestBytes) {
+			if err := send(shard, p); err != nil {
+				return nil, err
+			}
+			p = newPending()
+			byShard[shard] = p
+		}
+		if p.cur == nil || p.curU != u {
+			p.cur = &corepb.UnitBatch{Unit: &corepb.UnitRef{Tenant: u.tenant, Window: u.window, Bucket: 0, Key: key}}
+			p.curU = u
+			p.req.Units = append(p.req.Units, p.cur)
+			p.bytes += len(u.tenant) + 48
+		}
+		p.items += items
+		p.bytes += size
+		return p, nil
+	}
+	for _, u := range order {
+		key := sharding.ByUnit(u.tenant, u.window, 0)
+		sh, ok := topology.Find(shards, key)
+		if !ok {
+			return fmt.Errorf("no shard of the Indexer holds the unit of %q, window %d", u.tenant, u.window)
+		}
+		known := w.indexed[u]
+		seen := map[uint64]bool{}
+		for _, fs := range units[u] {
+			if _, ok := known[fs.id]; !ok && !seen[fs.id] {
+				seen[fs.id] = true
+				p, err := room(sh.ID, u, uint32(key), 1, len(fs.labels)+16)
+				if err != nil {
+					return err
+				}
+				p.cur.Streams = append(p.cur.Streams, &corepb.StreamDef{Id: fs.id, Labels: fs.labels})
+				p.told[u] = append(p.told[u], fs.id)
+			}
+			// at most MaxBatch chunks of a stream in a request: a stream's chunks go in several requests if it has more
+			for rest := fs.chunks; len(rest) > 0; {
+				n := min(len(rest), corepb.MaxBatch/2)
+				p, err := room(sh.ID, u, uint32(key), n, 24+40*n)
+				if err != nil {
+					return err
+				}
+				p.cur.Chunks = append(p.cur.Chunks, &corepb.StreamChunks{Id: fs.id, Chunks: rest[:n]})
+				rest = rest[n:]
+			}
+		}
+	}
+	for _, id := range shardOrder {
+		if err := send(id, byShard[id]); err != nil {
+			return err
+		}
+	}
+	if w.indexedSize > maxIndexedStreams {
+		w.indexed, w.indexedSize = nil, 0
+	}
+	return nil
 }
 
 // finalizeStep bounds how many slices one FinalizeThrough call finalizes, so a large backlog is not one huge transaction.

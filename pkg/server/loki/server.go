@@ -63,7 +63,7 @@ func (s *Server) queryRange(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	out, err := encodeStreams(res)
+	out, err := encodeStreams(res, wantsCategorized(r))
 	if err != nil {
 		fail(w, err)
 		return

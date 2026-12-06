@@ -6,7 +6,7 @@
 # both without emulating a compiler (tools/dev/k8s/build-push.sh does).
 #
 #   cowboy  the cowboy binary and the Monstera admin CLI that bootstraps the nodes (the default target; every service but k6)
-#   k6      k6 with the xk6-loki extension, the load generator of the k6 service (README.md, "Load test")
+#   k6      k6 with the xk6-loki extension and the realistic load test's (tools/dev/loadgen), the load generator of the k6 service (README.md, "Load test")
 ARG GO_VERSION=1.27.4
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS build
@@ -30,10 +30,13 @@ ARG K6=v0.51.1-0.20240610082146-1f01a9bc2365
 ARG XK6_LOKI=v1.0.3
 RUN apk add --no-cache git
 ENV CGO_ENABLED=0
+# the extension of the realistic load test, a module of its own (tools/dev/loadgen)
+COPY tools/dev/loadgen /src/loadgen
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     GOBIN=/usr/local/bin go install go.k6.io/xk6/cmd/xk6@${XK6} \
  && mkdir -p /out \
- && GOOS=$TARGETOS GOARCH=$TARGETARCH xk6 build ${K6} --with github.com/grafana/xk6-loki@${XK6_LOKI} --output /out/k6
+ && GOOS=$TARGETOS GOARCH=$TARGETARCH xk6 build ${K6} --with github.com/grafana/xk6-loki@${XK6_LOKI} \
+      --with github.com/spiridonov/cowboy/tools/dev/loadgen=/src/loadgen --output /out/k6
 
 FROM alpine:3.22 AS k6
 COPY --from=k6build /out/k6 /usr/local/bin/k6

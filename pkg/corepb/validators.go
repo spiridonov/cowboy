@@ -418,6 +418,45 @@ func (r *AddChunksRequest) Validate() error {
 	return validateUnit(r.Unit)
 }
 
+// MaxUnitsPerBatch bounds the units one AddUnits carries.
+const MaxUnitsPerBatch = 20000
+
+func (r *AddUnitsRequest) Validate() error {
+	if len(r.Units) == 0 || len(r.Units) > MaxUnitsPerBatch {
+		return fmt.Errorf("an AddUnits needs 1..%d units", MaxUnitsPerBatch)
+	}
+	items := 0
+	for _, u := range r.Units {
+		if u == nil {
+			return errors.New("a unit batch is empty")
+		}
+		if err := validateUnit(u.Unit); err != nil {
+			return err
+		}
+		for _, sd := range u.Streams {
+			if sd == nil || sd.Labels == "" {
+				return errors.New("a stream needs labels")
+			}
+		}
+		for _, st := range u.Chunks {
+			if st == nil || len(st.Chunks) == 0 {
+				return errors.New("every stream needs chunks")
+			}
+			for _, c := range st.Chunks {
+				if c == nil || c.From > c.Through || c.Entries <= 0 || c.Size <= 0 {
+					return errors.New("bad chunk")
+				}
+			}
+			items += len(st.Chunks)
+		}
+		items += len(u.Streams)
+	}
+	if items == 0 || items > MaxBatch {
+		return fmt.Errorf("an AddUnits needs 1..%d streams and chunks", MaxBatch)
+	}
+	return nil
+}
+
 func (r *SelectChunksRequest) Validate() error {
 	if len(r.Matchers) == 0 {
 		return errors.New("at least one matcher is required")

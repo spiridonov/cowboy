@@ -151,6 +151,7 @@ message QueryRecentRequest {
 message RecentEntry {
   int64 ts = 1;
   string line = 2;
+  bytes meta = 3; // the line's structured metadata, packed (pkg/structmeta); empty if it has none
 }
 
 message RecentStream {

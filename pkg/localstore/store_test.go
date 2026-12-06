@@ -165,38 +165,6 @@ func entries(s *Store) int {
 	return n
 }
 
-func fileBytes(t *testing.T, s *Store, k Key) []byte {
-	t.Helper()
-	b, err := os.ReadFile(s.path(k))
-	require.NoError(t, err)
-	return b
-}
-
-// diskBytes is the size of all the files under the store's directory.
-func diskBytes(t *testing.T, s *Store) int64 {
-	t.Helper()
-	var n int64
-	require.NoError(t, filepath.Walk(s.Dir(), func(p string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() {
-			n += info.Size()
-		}
-		return err
-	}))
-	return n
-}
-
-func exists(t *testing.T, p string) bool {
-	t.Helper()
-	_, err := os.Stat(p)
-	if err == nil {
-		return true
-	}
-	require.True(t, os.IsNotExist(err), err)
-	return false
-}
-
-func recSize(k Key, seq uint64, n int) int64 { return int64(len(encode(seq, lines(k, seq, n)))) }
-
 // ---------------------------------------------------------------- reading and writing records
 
 func TestAppendAndReadBack(t *testing.T) {
@@ -266,22 +234,7 @@ func TestStreamsAreListedPerTenantInOrder(t *testing.T) {
 	require.Equal(t, 5, s.Stats().Streams)
 }
 
-func TestTenantNamesCannotEscapeTheDirectory(t *testing.T) {
-	s := open(t)
-	for _, tenant := range []string{"../../etc", "a/b", "..", ".", "", "ünï", "with space", "%41"} {
-		k := Key{tenant, 7}
-		require.NoError(t, s.Append(k, 1, 0, es(1, 1, "x")), tenant)
-		got, err := s.Read(k, all, 0, 1<<62)
-		require.NoError(t, err, tenant)
-		require.Len(t, got, 1, tenant)
-		rel, err := filepath.Rel(s.Dir(), s.path(k))
-		require.NoError(t, err)
-		require.NotContains(t, rel, "..", tenant)
-	}
-	require.Equal(t, 8, s.Stats().Streams, "all different tenants, including the ones whose escapes could collide")
-}
-
-func TestStatsFollowTheFiles(t *testing.T) {
+func TestStatsFollowTheRecords(t *testing.T) {
 	s := open(t)
 	require.Equal(t, Stats{}, s.Stats())
 	for i := uint64(1); i <= 5; i++ {
@@ -323,64 +276,69 @@ func TestOpenClearsTheDirectoryAndCloseRemovesIt(t *testing.T) {
 	require.False(t, exists(t, dir))
 }
 
-// A record cut short at the end of a file is what a reader sees while an append is in progress, or after a crash. It is
-// ignored; a complete record that does not match its checksum is an error.
-func TestATornTailIsIgnoredAndCorruptionIsAnError(t *testing.T) {
+// A block that was damaged on the disk is an error, not lines that are silently missing: a record that does not match its checksum is
+// refused by Read and by ReadRun, and the records of a stream that are still in memory are read as they were.
+func TestADamagedBlockIsAnErrorAndMemoryIsNot(t *testing.T) {
 	s := open(t)
 	k := Key{"t", 1}
 	require.NoError(t, s.Append(k, 1, 0, es(1, 5, "a")))
 	require.NoError(t, s.Append(k, 2, 0, es(10, 5, "b")))
-	p := s.path(k)
-	full, err := os.ReadFile(p)
+	_, err := s.Seal()
 	require.NoError(t, err)
+	require.NoError(t, s.Append(k, 3, 0, es(20, 5, "c")))
+	got, err := s.Read(k, all, 0, 1<<62)
+	require.NoError(t, err)
+	require.Len(t, got, 15, "two records from the disk and one from memory")
 
-	for cut := 1; cut < 20; cut++ {
-		require.NoError(t, os.WriteFile(p, full[:len(full)-cut], 0o600))
-		got, err := s.Read(k, all, 0, 1<<62)
-		require.NoError(t, err, "cut %d", cut)
-		require.Equal(t, es(1, 5, "a"), got, "only the complete record, cut %d", cut)
-		got, err = s.ReadRun(r(k, 1, 2))
-		require.NoError(t, err, "cut %d", cut)
-		require.Equal(t, es(1, 5, "a"), got, "a run is read the same way, cut %d", cut)
-	}
-
-	bad := append([]byte(nil), full...)
-	bad[len(bad)-1] ^= 0xff
-	require.NoError(t, os.WriteFile(p, bad, 0o600))
+	require.Len(t, s.segs, 1)
+	sg := s.segs[0]
+	b := make([]byte, 1)
+	_, err = sg.f.ReadAt(b, sg.size-1)
+	require.NoError(t, err)
+	b[0] ^= 0xff
+	_, err = sg.f.WriteAt(b, sg.size-1)
+	require.NoError(t, err)
 	_, err = s.Read(k, all, 0, 1<<62)
 	require.ErrorIs(t, err, ErrCorrupt)
-	_, err = s.ReadRun(r(k, 1, 2))
+	_, err = s.ReadRun(r(k, 1, 3))
 	require.ErrorIs(t, err, ErrCorrupt)
+	got, err = s.ReadRun(r(k, 3, 3))
+	require.NoError(t, err, "a run of records that were not damaged is read")
+	require.Equal(t, es(20, 5, "c"), got)
 }
 
-func TestReadRunOfAStreamWithoutAFileIsAnError(t *testing.T) {
+func TestReadRunOfAStreamWithoutDataIsAnError(t *testing.T) {
 	s := open(t)
 	_, err := s.ReadRun(r(Key{"t", 1}, 1, 2))
 	require.Error(t, err)
 }
 
-// A failed append leaves the store as it was, and the same slice can be appended once the disk is back: it was not taken for one
-// that was appended already.
-func TestAFailedAppendChangesNothing(t *testing.T) {
+// A seal that fails leaves the records where they were, in memory and readable, and the next seal writes them.
+func TestAFailedSealChangesNothing(t *testing.T) {
 	s := open(t)
 	k := Key{"t", 1}
 	put(t, s, k, 1, 10, 2)
-	other := Key{"u", 1}
-	// a plain file where the tenant's directory has to be
-	require.NoError(t, os.WriteFile(filepath.Join(s.Dir(), pathEscape("u")), []byte("x"), 0o600))
+	put(t, s, k, 2, 20, 2)
+	// the directory is gone: the segment cannot be made
+	require.NoError(t, os.Rename(s.Dir(), s.Dir()+".away"))
 	before, bytesBefore := snap(s), s.Stats()
-	require.Error(t, s.Append(other, 5, 10, es(1, 1, "x")))
+	_, err := s.Seal()
+	require.Error(t, err)
 	require.Equal(t, before, snap(s))
-	require.Equal(t, bytesBefore, s.Stats())
-	require.Empty(t, s.Streams("u"))
-	require.False(t, s.Has(other), "not even an entry")
-
-	require.NoError(t, os.Remove(filepath.Join(s.Dir(), pathEscape("u"))))
-	require.NoError(t, s.Append(other, 5, 10, es(1, 1, "x")))
-	require.Equal(t, []Run{r(k, 1, 1), r(other, 5, 5)}, snap(s).open)
-	got, err := s.Read(other, all, 0, 1<<62)
+	require.Equal(t, bytesBefore.Bytes, s.Stats().Bytes)
+	got, err := s.Read(k, all, 0, 1<<62)
 	require.NoError(t, err)
-	require.Len(t, got, 1)
+	require.Len(t, got, 4)
+
+	require.NoError(t, os.Rename(s.Dir()+".away", s.Dir()))
+	n, err := s.Seal()
+	require.NoError(t, err)
+	require.Positive(t, n)
+	require.Equal(t, 1, s.Stats().Segments)
+	got, err = s.Read(k, all, 0, 1<<62)
+	require.NoError(t, err)
+	require.Len(t, got, 4)
+	require.Zero(t, s.Stats().Waiting)
 }
 
 // ---------------------------------------------------------------- closed runs
@@ -602,7 +560,7 @@ func TestARecordBelowTheFloorIsWrittenAndStartsNoRun(t *testing.T) {
 	require.Empty(t, s.Closed(0))
 	_, ok := s.FirstUnflushedSeq()
 	require.False(t, ok)
-	require.Equal(t, int64(len(encode(4, lines(k, 4, 2)))+len(encode(10, lines(k, 10, 1)))), s.Stats().Bytes)
+	require.Equal(t, diskBytes(t, s), s.Stats().Bytes)
 	require.Equal(t, []ids.StreamID{1}, s.Streams("t"))
 	got, err := s.Read(k, all, 0, 1<<62)
 	require.NoError(t, err)
@@ -618,4 +576,11 @@ func TestARecordBelowTheFloorIsWrittenAndStartsNoRun(t *testing.T) {
 	end, ok := openEnd(s, k)
 	require.True(t, ok)
 	require.EqualValues(t, 600, end)
+}
+
+// recordSize is what a record counts for in the size of a run: the bytes its lines make in a chunk, as the store works that out from the
+// record alone (its cost).
+func recordSize(seq uint64, es []chunk.Entry) int64 {
+	_, _, cost := encode(seq, es)
+	return cost
 }

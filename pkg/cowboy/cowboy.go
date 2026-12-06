@@ -52,6 +52,10 @@ type Config struct {
 	// ObjectDir is the directory of the object store when Bucket is nil; it defaults to DataDir/objects. Processes that share
 	// the object store (the gateway and the nodes) must name the same one.
 	ObjectDir string
+	// ObjectNoSync: the object store that is a directory does not fsync an object before it is renamed into place (objstore.FS.NoSync), as a
+	// bucket does not make a client wait for a disk. For a dev cluster, so that the writes of its stand-in for a bucket are not counted with the
+	// volumes of the nodes.
+	ObjectNoSync bool
 
 	IngesterShards int // power of two, at most 4096, default 4
 	IndexerShards  int // power of two, default 2
@@ -171,6 +175,7 @@ func (c *Config) defaults() error {
 		if err != nil {
 			return err
 		}
+		b.NoSync = c.ObjectNoSync
 		c.Bucket = b
 	}
 
@@ -277,7 +282,7 @@ func NewNonclustered(cfg Config) (*System, error) {
 	}
 	// The stub tells the core factory each shard's ID and range as it builds the shards,
 	// so the layout is captured from there instead of recomputed.
-	var ingLayout, stgLayout, idLayout topology.Capture
+	var ingLayout, stgLayout, idLayout, idxLayout topology.Capture
 	idsvc := coreapis.NewIdServiceNonclusteredStub(cfg.IdServiceShards, &coreapis.IdServiceNonclusteredApplicationCoresFactory{
 		CowboyIdServiceCoreFactoryFunc: func(id string, lo, hi cluster.ShardKey) coreapis.CowboyIdServiceCoreApi {
 			idLayout.Add(id, lo, hi)
@@ -301,6 +306,7 @@ func NewNonclustered(cfg Config) (*System, error) {
 	}, cfg.Logger)
 	idx := coreapis.NewIndexerNonclusteredStub(cfg.IndexerShards, &coreapis.IndexerNonclusteredApplicationCoresFactory{
 		CowboyIndexerCoreFactoryFunc: func(id string, lo, hi cluster.ShardKey) coreapis.CowboyIndexerCoreApi {
+			idxLayout.Add(id, lo, hi)
 			return cfg.indexerCore(ns, id, lo, hi)
 		},
 	}, cfg.Logger)
@@ -312,7 +318,7 @@ func NewNonclustered(cfg Config) (*System, error) {
 	sys.stores = []*nodestore.Store{ns}
 	sys.ingesterStub = ing
 	sys.replicas = cfg.Workers()
-	sys.replicas.Bind(WorkerClients{IdService: idsvc, Staging: stg, StagingLayout: &stgLayout, Ingester: ing, Indexer: idx})
+	sys.replicas.Bind(WorkerClients{IdService: idsvc, Staging: stg, StagingLayout: &stgLayout, Ingester: ing, Indexer: idx, IndexerLayout: &idxLayout})
 	return sys, nil
 }
 

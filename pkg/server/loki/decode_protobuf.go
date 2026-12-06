@@ -2,20 +2,18 @@ package loki
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"io"
-	"math"
 	"mime"
 	"net/http"
-	"time"
+	"unsafe"
 
 	"github.com/golang/snappy"
 
 	"github.com/grafana/loki/v3/pkg/logproto"
 
 	"github.com/spiridonov/cowboy/pkg/distributor"
-	"github.com/spiridonov/cowboy/pkg/ids"
+	"github.com/spiridonov/cowboy/pkg/structmeta"
 )
 
 // isProtobufPush says whether a push is in Loki's native format: its Content-Type is application/x-protobuf, or it says it is snappy
@@ -29,7 +27,7 @@ func isProtobufPush(r *http.Request) bool {
 }
 
 // decodeProtobufPush reads a push in Loki's native format: a logproto.PushRequest, protobuf encoded, compressed in one block of snappy
-// (the raw block format, not the framing one). Structured metadata, which the JSON push has no place for either, is dropped.
+// (the raw block format, not the framing one). The structured metadata of an entry is kept, packed (package structmeta).
 func decodeProtobufPush(body io.Reader, contentLength int64) ([]distributor.Stream, error) {
 	compressed, err := readPushBody(body, contentLength)
 	if err != nil {
@@ -47,29 +45,8 @@ func decodeProtobufPush(body io.Reader, contentLength int64) ([]distributor.Stre
 	if err != nil {
 		return nil, fmt.Errorf("bad push body: not snappy: %w", err)
 	}
-	var req logproto.PushRequest
-	if err := req.Unmarshal(raw); err != nil {
-		return nil, fmt.Errorf("bad push body: not a push request: %w", err)
-	}
-
-	streams := make([]distributor.Stream, 0, len(req.Streams))
-	for i := range req.Streams {
-		s := &req.Streams[i]
-		labels, err := parseStreamLabels(s.Labels)
-		if err != nil {
-			return nil, err
-		}
-		ds := distributor.Stream{Labels: labels, Entries: make([]distributor.Entry, len(s.Entries))}
-		for j := range s.Entries {
-			ts, err := entryNanos(s.Entries[j].Timestamp)
-			if err != nil {
-				return nil, err
-			}
-			ds.Entries[j] = distributor.Entry{Ts: ts, Line: s.Entries[j].Line}
-		}
-		streams = append(streams, ds)
-	}
-	return streams, nil
+	// the lines and the labels of the streams are views of raw, which stays alive as long as they are used
+	return parsePush(raw)
 }
 
 // readPushBody reads the whole body, which the caller has limited, into a buffer of the size the request says it has.
@@ -85,43 +62,29 @@ func readPushBody(body io.Reader, contentLength int64) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// parseStreamLabels reads the labels of a stream as a client writes them, {app="web", env="prod"}, in any order, and refuses a label
-// that is there twice, which Loki refuses too.
-func parseStreamLabels(s string) (map[string]string, error) {
-	ls, err := ids.ParseCanonical(s)
-	if err != nil {
-		return nil, fmt.Errorf("bad labels %s", abbreviate(s))
+// The most structured metadata an entry may carry, which are Loki's defaults: 128 pairs, 64 KiB of names and values, a name of at most
+// 1024 bytes. The names must not be empty.
+const (
+	maxMetaPairs     = 128
+	maxMetaBytes     = 64 << 10
+	maxMetaNameBytes = 1024
+)
+
+// A LabelAdapter and a structmeta.Pair must stay the same two strings, or the conversion in decodeProtobufPush reads the wrong memory.
+var _ = [1]struct{}{}[unsafe.Sizeof(logproto.LabelAdapter{})-unsafe.Sizeof(structmeta.Pair{})]
+
+// checkMeta refuses the structured metadata of an entry that is over the limits or has a name that is empty.
+func checkMeta(ps []structmeta.Pair) error {
+	if len(ps) > maxMetaPairs {
+		return fmt.Errorf("an entry has %d structured metadata pairs, the limit is %d", len(ps), maxMetaPairs)
 	}
-	m := make(map[string]string, len(ls))
-	for _, l := range ls {
-		if _, dup := m[l.Name]; dup {
-			return nil, fmt.Errorf("label %q is twice in %s", l.Name, abbreviate(s))
+	if n := structmeta.Size(ps); n > maxMetaBytes {
+		return fmt.Errorf("an entry has %d bytes of structured metadata, the limit is %d", n, maxMetaBytes)
+	}
+	for _, p := range ps {
+		if p.Name == "" || len(p.Name) > maxMetaNameBytes {
+			return fmt.Errorf("a structured metadata name must be 1 to %d bytes", maxMetaNameBytes)
 		}
-		m[l.Name] = l.Value
 	}
-	return m, nil
-}
-
-// abbreviate cuts a client's text to what an error message should hold.
-func abbreviate(s string) string {
-	const most = 120
-	if len(s) > most {
-		return fmt.Sprintf("%q...", s[:most])
-	}
-	return fmt.Sprintf("%q", s)
-}
-
-// maxEntryTime is the latest time that has a Unix nanosecond count, in the year 2262.
-var maxEntryTime = time.Unix(0, math.MaxInt64)
-
-// entryNanos is a timestamp of an entry in Unix nanoseconds. One before 1970 is -1, which the Distributor refuses, as it does a
-// negative one in a JSON push; one that has no count is refused here.
-func entryNanos(t time.Time) (int64, error) {
-	switch {
-	case t.Before(time.Unix(0, 0)):
-		return -1, nil
-	case t.After(maxEntryTime):
-		return 0, errors.New("a timestamp is after the year 2262")
-	}
-	return t.UnixNano(), nil
+	return nil
 }

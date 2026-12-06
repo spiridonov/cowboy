@@ -8,6 +8,7 @@ import (
 
 	"github.com/spiridonov/cowboy/pkg/distributor"
 	"github.com/spiridonov/cowboy/pkg/querier"
+	"github.com/spiridonov/cowboy/pkg/structmeta"
 )
 
 // Handler orchestrates the Distributor and the Querier for the HTTP layer.
@@ -26,9 +27,19 @@ func (h *Handler) now() time.Time {
 
 // Push stores the streams of a tenant and returns once they are acknowledged.
 func (h *Handler) Push(ctx context.Context, tenant string, streams []distributor.Stream) error {
+	var lines, lineBytes, metaBytes int
 	for _, s := range streams {
-		pushedLines.Add(float64(len(s.Entries)))
+		lines += len(s.Entries)
+		for _, e := range s.Entries {
+			lineBytes += len(e.Line)
+			if e.Meta != "" {
+				metaBytes += structmeta.PackedSize(e.Meta)
+			}
+		}
 	}
+	pushedBytes.WithLabelValues("lines").Add(float64(lineBytes))
+	pushedBytes.WithLabelValues("meta").Add(float64(metaBytes))
+	pushedLines.Add(float64(lines))
 	return h.Distributor.Push(ctx, tenant, streams)
 }
 

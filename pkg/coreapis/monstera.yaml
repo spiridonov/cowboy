@@ -102,6 +102,10 @@ cores:
       - name: AddChunks
         method_number: 2
         sharded: true
+      # many units of one shard in one update (a flush): it names the shard, as TouchStreams does, and the core refuses a unit that is not its own
+      - name: AddUnits
+        method_number: 3
+        sharded: false
 stubs:
   - name: IdService
     cores:

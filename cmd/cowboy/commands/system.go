@@ -23,6 +23,7 @@ import (
 type systemFlags struct {
 	dataDir             string
 	objectDir           string
+	objectNoSync        bool
 	s3Bucket            string
 	s3Endpoint          string
 	s3Region            string
@@ -46,6 +47,7 @@ type systemFlags struct {
 	flushMaxAge         time.Duration
 	localRetain         time.Duration
 	distributorFlushIn  time.Duration
+	distributorFlushBy  int
 	distributorObjects  int
 	touchGranularity    time.Duration
 
@@ -56,6 +58,7 @@ type systemFlags struct {
 func addSystemFlags(cmd *cobra.Command, f *systemFlags) {
 	cmd.PersistentFlags().StringVar(&f.dataDir, "data-dir", "./data", "Base directory for data")
 	cmd.PersistentFlags().StringVar(&f.objectDir, "object-dir", "", "Directory of the object store, which the gateway and the nodes must share (default <data-dir>/objects); --object-s3-bucket makes it an S3 bucket instead")
+	cmd.PersistentFlags().BoolVar(&f.objectNoSync, "object-nosync", false, "Do not fsync an object of the directory object store before it is renamed into place: a bucket does not make a client wait for a disk, so a dev cluster does not charge its volume for it; with --object-dir")
 	cmd.PersistentFlags().StringVar(&f.s3Bucket, "object-s3-bucket", "", "Keep the object store in this S3 bucket (Amazon S3, MinIO or another S3-compatible store) instead of a directory; the gateway and the nodes name the same one. The credentials are the environment's (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or MINIO_ACCESS_KEY and MINIO_SECRET_KEY), then the role of the pod or the instance")
 	cmd.PersistentFlags().StringVar(&f.s3Endpoint, "object-s3-endpoint", "", "Host or host:port of the S3 API, without a scheme (default Amazon S3); with --object-s3-bucket")
 	cmd.PersistentFlags().StringVar(&f.s3Region, "object-s3-region", "", "Region of the S3 bucket (default: found for Amazon S3, us-east-1 for other stores); with --object-s3-bucket")
@@ -123,6 +126,7 @@ func addFlushMaxAgeFlag(cmd *cobra.Command, f *systemFlags) {
 // addCollectorFlags are the flags of the Distributor and the collectors, which run in the gateway (and in single-node mode).
 func addCollectorFlags(cmd *cobra.Command, f *systemFlags) {
 	cmd.PersistentFlags().DurationVar(&f.distributorFlushIn, "distributor-flush-interval", 250*time.Millisecond, "How long a push may wait in the buffer before its staging object is cut; it is most of the time a push takes to be acknowledged, which must not be more than today's (DESIGN.md D33)")
+	cmd.PersistentFlags().IntVar(&f.distributorFlushBy, "distributor-flush-bytes", distributor.DefaultFlushBytes, "The size at which the Distributor cuts its buffer before the interval ends, in bytes of lines (128 MiB, which DESIGN.md 8 sizes the cell with): a Distributor that takes more than this in an interval cuts sooner than the interval, makes more staging objects and registrations, and the Ingester shards read more slices (DESIGN.md R2)")
 	cmd.PersistentFlags().IntVar(&f.distributorObjects, "distributor-objects-per-flush", 1, "How many staging objects the Distributor cuts each buffer into, by key range (a power of two from 1 to 64), and writes in parallel: each is that many times smaller, so a push is acknowledged sooner, and with at most as many as there are Ingester shards the slice reads do not change; it costs a PUT and a registration for each (DESIGN.md D34)")
 	cmd.PersistentFlags().IntVar(&f.stagingGCConcurrency, "staging-gc-concurrency", 16, "How many requests to the object store the staging object collector has in flight at once, all StagingService shards together: a request deletes a batch of staging objects, or one object if the object store cannot delete in batches")
 	cmd.PersistentFlags().IntVar(&f.stagingGCDeleteBatch, "staging-gc-delete-batch", 100, "How many staging objects one delete request to the object store carries, when it can delete in batches (at most 1000, the limit of S3's DeleteObjects); a page of 1000 objects is cut into requests of this many, which go out together, so the default makes ten of them")
@@ -192,6 +196,7 @@ func (f *systemFlags) config() (cowboy.Config, error) {
 		Bucket:              bucket,
 		DataDir:             f.dataDir,
 		ObjectDir:           f.objectDir,
+		ObjectNoSync:        f.objectNoSync,
 		IngesterShards:      f.ingesterShards,
 		IndexerShards:       f.indexerShards,
 		StagingShards:       f.stagingShards,
@@ -199,7 +204,7 @@ func (f *systemFlags) config() (cowboy.Config, error) {
 		MaxStreamsPerTenant: f.maxStreamsPerTenant,
 		TenantLimits:        limits,
 		PartitionStreams:    f.partitionStreams,
-		Distributor:         distributor.Config{FlushInterval: f.distributorFlushIn, ObjectsPerFlush: f.distributorObjects, BucketBits: f.bucketBits, TouchGranularity: f.touchGranularity},
+		Distributor:         distributor.Config{FlushBytes: f.distributorFlushBy, FlushInterval: f.distributorFlushIn, ObjectsPerFlush: f.distributorObjects, BucketBits: f.bucketBits, TouchGranularity: f.touchGranularity},
 		Worker:              workers.IngesterWorkerConfig{ChunkTargetBytes: f.chunkTargetBytes, FlushMaxAge: f.flushMaxAge, LocalRetain: f.localRetain, DownloadConcurrency: f.downloadConcurrency, AppendConcurrency: f.appendConcurrency},
 		StagingGC:           workers.StagingGCConfig{Concurrency: f.stagingGCConcurrency, DeleteBatch: f.stagingGCDeleteBatch},
 		IdGC:                workers.IdServiceGCConfig{ActiveAfter: f.activeAfter, EvictAfter: f.evictAfter},

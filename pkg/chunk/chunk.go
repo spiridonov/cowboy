@@ -7,12 +7,13 @@
 package chunk
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"hash/crc32"
 	"math"
 	"net/url"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/grafana/loki/v3/pkg/chunkenc"
@@ -23,6 +24,8 @@ import (
 
 	"github.com/spiridonov/cowboy/pkg/corepb"
 	"github.com/spiridonov/cowboy/pkg/ids"
+	"github.com/spiridonov/cowboy/pkg/record"
+	"github.com/spiridonov/cowboy/pkg/structmeta"
 )
 
 const (
@@ -41,17 +44,68 @@ const (
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
-// Entry is one log line.
-type Entry struct {
-	Ts   int64 // Unix nanoseconds
-	Line string
+// Entry is one log line (package record): its time, the line, and its structured metadata in the packed form (package structmeta), empty for a
+// line that has none. The metadata is stored with the line in the chunk (Loki's V4 format, which keeps it next to the line and out of the
+// index), and is not part of a line's identity: two entries that have the same time and the same line are one, whatever their metadata
+// (SortDedup).
+type Entry = record.Entry
+
+// logEntries makes the entries that Loki's chunk takes, from ours, one after another in the same one: its metadata slice is reused (a chunk
+// copies what it keeps), which at a line a time is the difference of an allocation for each.
+type logEntries struct {
+	le    logproto.Entry
+	pairs []structmeta.Pair
+	ads   []logproto.LabelAdapter
+}
+
+// of fills the entry for e and returns it. The next call changes it.
+func (l *logEntries) of(e Entry) (*logproto.Entry, error) {
+	l.le.Timestamp = time.Unix(0, e.Ts)
+	l.le.Line = e.Line
+	l.le.StructuredMetadata = nil
+	if e.Meta != "" {
+		var err error
+		if l.pairs, err = structmeta.AppendPairs(l.pairs[:0], e.Meta); err != nil {
+			return nil, fmt.Errorf("chunk: %w", err)
+		}
+		l.ads = l.ads[:0]
+		for _, p := range l.pairs {
+			l.ads = append(l.ads, logproto.LabelAdapter{Name: p.Name, Value: p.Value})
+		}
+		l.le.StructuredMetadata = l.ads
+	}
+	return &l.le, nil
 }
 
 // SortDedup returns the entries ordered by timestamp, with entries that repeat a timestamp and a line dropped. The
-// input is not changed.
+// input is not changed (and is returned as it is when it needs nothing). Entries that are in order already, as the lines of one stream mostly are, are not sorted again (a stable sort
+// of what is in order is what it was, so the result is the same), and the others are sorted with the generic stable sort, which does
+// not swap its 24-byte entries through reflection: on a node at 2.4 GB/s of pushes the stable sort of sort.SliceStable was 16% of
+// the CPU, from the size measure of every record block (localstore) and the flush.
 func SortDedup(in []Entry) []Entry {
+	// the lines of a stream are in order and have no two the same time, nearly always: then they are what they should be, and are not copied
+	// (the callers do not change the entries either)
+	strict := true
+	for i := 1; i < len(in); i++ {
+		if in[i].Ts <= in[i-1].Ts {
+			strict = false
+			break
+		}
+	}
+	if strict {
+		return in
+	}
 	es := append([]Entry(nil), in...)
-	sort.SliceStable(es, func(i, j int) bool { return es[i].Ts < es[j].Ts })
+	inOrder := true
+	for i := 1; i < len(es); i++ {
+		if es[i].Ts < es[i-1].Ts {
+			inOrder = false
+			break
+		}
+	}
+	if !inOrder {
+		slices.SortStableFunc(es, func(a, b Entry) int { return cmp.Compare(a.Ts, b.Ts) })
+	}
 	out := es[:0]
 	for i := 0; i < len(es); i++ {
 		dup := false
@@ -98,8 +152,13 @@ func EncodedSize(entries []Entry) (int, error) {
 		return 0, nil
 	}
 	c := chunkenc.NewMemChunk(chunkenc.ChunkFormatV4, encoding, chunkenc.UnorderedWithStructuredMetadataHeadBlockFmt, blockSize, math.MaxInt32)
+	var l logEntries
 	for _, e := range es {
-		if _, err := c.Append(&logproto.Entry{Timestamp: time.Unix(0, e.Ts), Line: e.Line}); err != nil {
+		le, err := l.of(e)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := c.Append(le); err != nil {
 			return 0, fmt.Errorf("chunk: append: %w", err)
 		}
 	}
@@ -138,8 +197,12 @@ func Build(entries []Entry, limit int) ([]Chunk, error) {
 		cur = nil
 		return nil
 	}
+	var l logEntries
 	for _, e := range es {
-		le := &logproto.Entry{Timestamp: time.Unix(0, e.Ts), Line: e.Line}
+		le, err := l.of(e)
+		if err != nil {
+			return nil, err
+		}
 		if cur != nil && !cur.SpaceFor(le) {
 			if err := finish(); err != nil {
 				return nil, err
@@ -189,7 +252,7 @@ func Read(ctx context.Context, data []byte, start, end int64) ([]Entry, error) {
 	var out []Entry
 	for it.Next() {
 		e := it.At()
-		out = append(out, Entry{Ts: e.Timestamp.UnixNano(), Line: e.Line})
+		out = append(out, Entry{Ts: e.Timestamp.UnixNano(), Line: e.Line, Meta: packAdapters(e.StructuredMetadata)})
 	}
 	err = it.Err()
 	if cerr := it.Close(); err == nil {
@@ -199,4 +262,16 @@ func Read(ctx context.Context, data []byte, start, end int64) ([]Entry, error) {
 		return nil, fmt.Errorf("chunk: %w", err)
 	}
 	return out, nil
+}
+
+// packAdapters is the packed form of the structured metadata of a line read from a chunk.
+func packAdapters(ls []logproto.LabelAdapter) string {
+	if len(ls) == 0 {
+		return ""
+	}
+	ps := make([]structmeta.Pair, len(ls))
+	for i, l := range ls {
+		ps[i] = structmeta.Pair{Name: l.Name, Value: l.Value}
+	}
+	return structmeta.Pack(ps)
 }

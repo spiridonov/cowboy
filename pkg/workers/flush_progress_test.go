@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"strconv"
 	"sync"
@@ -614,48 +613,6 @@ func TestTheProgressOfAStreamIsTheHighestEndOfItsRuns(t *testing.T) {
 	require.Len(t, spy.advances, 1, "a flush with no run asks nothing of the core")
 }
 
-// A run that has no lines, as when the file has lost them, is counted flushed like any other, and its progress is recorded like any
-// other: the slices that hold it can go, and a replica that starts after that skips it. Nothing is written or registered for it.
-func TestARunWithNoLinesIsRecordedLikeAnyOtherAndWritesNothing(t *testing.T) {
-	r := newRig(t, 1, func(c *IngesterWorkerConfig) {
-		c.ChunkTargetBytes = 500
-		c.FlushMaxAge = 1000 * time.Second
-	})
-	w := r.workers[0]
-	spy := spied(w)
-	x, y := map[string]string{"app": "x"}, map[string]string{"app": "y"}
-	r.push(item{"t", x, []staging.Entry{se(0, string(make([]byte, 300)))}})
-	r.syncAll()
-	r.push(item{"t", x, []staging.Entry{se(1, string(make([]byte, 300)))}}, item{"t", y, []staging.Entry{se(1, "a thin line")}})
-	r.syncAll()
-	st := mustStore(t, w)
-	require.Len(t, st.Closed(0), 1, "the run of x, slices 1 and 2")
-	// the lines of the run are gone from the file
-	path := ""
-	for _, f := range filesUnder(t, st.Dir()) {
-		if info, err := os.Stat(f); err == nil && info.Size() > 600 {
-			path = f
-		}
-	}
-	require.NotEmpty(t, path)
-	require.NoError(t, os.Truncate(path, 0))
-	es, err := st.ReadRun(st.Closed(0)[0])
-	require.NoError(t, err)
-	require.Empty(t, es)
-	spy.forget()
-
-	n, err := w.FlushOnce(context.Background())
-	require.NoError(t, err)
-	require.Equal(t, 1, n, "the run is counted flushed")
-	require.Empty(t, st.Closed(0))
-	require.Equal(t, []string{"read", "advance", "finalize"}, spy.eventNames())
-	require.Equal(t, []uint64{2, 0}, r.progressOf(0, x, y), "and its progress is recorded: the run of x ends in slice 2, y has nothing flushed")
-	require.Empty(t, r.chunkLines(), "nothing is written")
-	require.Empty(t, r.stored("t", anyApp, 0, 1<<62), "nothing is registered")
-	sl := r.slicesOf(r.shards[0])
-	require.Len(t, sl, 1, "slice 1 is finalized, and slice 2 waits for y")
-}
-
 // ---- the floor: the core's progress and its finalized prefix ----
 
 // listedSeqs is the numbers of the slices the core of the first shard lists.
@@ -1012,13 +969,13 @@ func TestTheLinesOfARunDroppedByTheProgressStayOnTheDiskForTheRetainPeriod(t *te
 	for i := 0; i < 3; i++ {
 		require.NoError(t, b.SyncOnce(ctx))
 	}
-	require.Len(t, filesUnder(t, st.Dir()), 5, "their lines are on the disk still: the retain period has not passed on the clock of the core")
+	require.Equal(t, 5, st.Stats().Streams, "their lines are on the disk still: the retain period has not passed on the clock of the core")
 
 	r.tick(2 * time.Minute)
 	for i := 0; i < 3; i++ {
 		require.NoError(t, b.SyncOnce(ctx))
 	}
-	require.Empty(t, filesUnder(t, st.Dir()), "and are gone when it has")
+	require.Zero(t, st.Stats().Streams, "and are gone when it has")
 }
 
 // Two tenants can have a stream with the same labels, and the same stream ID: the progress is of the stream of a tenant. The

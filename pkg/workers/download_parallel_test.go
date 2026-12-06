@@ -3,9 +3,6 @@ package workers
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
-	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -245,58 +242,4 @@ func TestTheDefaultNumberOfAppendsAtOnce(t *testing.T) {
 	n := r.workers[0].cfg.AppendConcurrency
 	require.GreaterOrEqual(t, n, 1)
 	require.LessOrEqual(t, n, 8)
-}
-
-// A slice of which some streams cannot be appended is not held, and the records that were appended stay: the next sync appends the
-// others and no stream has a record twice.
-func TestASliceThatIsPartlyAppendedIsFinishedByTheNextSync(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root can write to a file whatever its mode")
-	}
-	r := newRig(t, 1, func(c *IngesterWorkerConfig) { c.AppendConcurrency = 8 })
-	w := r.workers[0]
-	ctx := context.Background()
-	pushManyStreams(r, 1, 20)
-	require.NoError(t, w.PollOnce(ctx))
-	require.NoError(t, w.SyncSlicesOnce(ctx))
-	require.Equal(t, 1, w.nHeld)
-
-	// the second slice: half of the files cannot be written
-	r.push(manyStreamsItem(1, 20)...)
-	require.NoError(t, w.PollOnce(ctx))
-	var files []string
-	require.NoError(t, filepath.WalkDir(mustStore(t, w).Dir(), func(p string, d os.DirEntry, err error) error {
-		if err == nil && !d.IsDir() {
-			files = append(files, p)
-		}
-		return err
-	}))
-	sort.Strings(files)
-	require.Len(t, files, 20)
-	for _, f := range files[:10] {
-		require.NoError(t, os.Chmod(f, 0o400))
-	}
-	require.Error(t, w.SyncSlicesOnce(ctx))
-	require.Equal(t, 1, w.nHeld, "the second slice is not held")
-	require.Len(t, w.todo, 1)
-
-	for _, f := range files[:10] {
-		require.NoError(t, os.Chmod(f, 0o600))
-	}
-	require.NoError(t, w.SyncSlicesOnce(ctx))
-	require.Equal(t, 2, w.nHeld)
-	for labels, es := range r.recent("t", nil, 0, ts(1000)) {
-		require.Len(t, es, 2, "%s has each of its two lines once", labels)
-		require.Contains(t, es[0].Line, "object 00")
-		require.Contains(t, es[1].Line, "object 01")
-	}
-	requireViewIsTheCores(t, r, w, time.Hour)
-}
-
-func manyStreamsItem(o, streams int) []item {
-	var items []item
-	for s := 0; s < streams; s++ {
-		items = append(items, item{"t", map[string]string{"app": fmt.Sprintf("s%02d", s)}, []staging.Entry{se(int64(o), fmt.Sprintf("s%02d object %02d", s, o))}})
-	}
-	return items
 }

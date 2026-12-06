@@ -994,6 +994,7 @@ type RecentEntry struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Ts            int64                  `protobuf:"varint,1,opt,name=ts,proto3" json:"ts,omitempty"`
 	Line          string                 `protobuf:"bytes,2,opt,name=line,proto3" json:"line,omitempty"`
+	Meta          []byte                 `protobuf:"bytes,3,opt,name=meta,proto3" json:"meta,omitempty"` // the line's structured metadata, packed (pkg/structmeta); empty if it has none
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1040,6 +1041,13 @@ func (x *RecentEntry) GetLine() string {
 		return x.Line
 	}
 	return ""
+}
+
+func (x *RecentEntry) GetMeta() []byte {
+	if x != nil {
+		return x.Meta
+	}
+	return nil
 }
 
 type RecentStream struct {
@@ -1818,10 +1826,11 @@ const file_pkg_corepb_ingester_proto_rawDesc = "" +
 	"\bstart_ns\x18\x03 \x01(\x03R\astartNs\x12\x15\n" +
 	"\x06end_ns\x18\x04 \x01(\x03R\x05endNs\x12\x16\n" +
 	"\x06cursor\x18\x05 \x01(\fR\x06cursor\x12\x1b\n" +
-	"\tmax_bytes\x18\x06 \x01(\x05R\bmaxBytes\"1\n" +
+	"\tmax_bytes\x18\x06 \x01(\x05R\bmaxBytes\"E\n" +
 	"\vRecentEntry\x12\x0e\n" +
 	"\x02ts\x18\x01 \x01(\x03R\x02ts\x12\x12\n" +
-	"\x04line\x18\x02 \x01(\tR\x04line\"{\n" +
+	"\x04line\x18\x02 \x01(\tR\x04line\x12\x12\n" +
+	"\x04meta\x18\x03 \x01(\fR\x04meta\"{\n" +
 	"\fRecentStream\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x16\n" +
 	"\x06labels\x18\x02 \x01(\tR\x06labels\x12C\n" +

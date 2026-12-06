@@ -1,4 +1,4 @@
-# Makes the cluster config (the shard counts of config.yaml, the three nodes) and provisions the nodes with it, once they listen. The
+# Makes the cluster config (the shard counts and the nodes of config.yaml) and provisions the nodes with it, once they listen. The
 # nodes come up unprovisioned and wait for this; bootstrapping is idempotent. The scripts are the ones compose.yaml runs.
 apiVersion: batch/v1
 kind: Job
@@ -10,7 +10,11 @@ spec:
     metadata:
       labels: {app: cowboy-bootstrap}
     spec:
-      restartPolicy: Never
+      # The cluster config is the ConfigMap cowboy-cluster-config, the same for every try and every pod: a retry in a new pod must not make
+      # a config of its own (the replica ids in it are random), or the nodes the first try had provisioned would hold one config and the
+      # others another, and no shard could elect a leader. The first try gives up after 60 tries (about two minutes), less than a cold
+      # start takes when the images are pulled.
+      restartPolicy: OnFailure
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -26,4 +30,6 @@ spec:
             - {name: config, mountPath: /config}
       volumes:
         - name: config
-          emptyDir: {}
+          # the cluster config, which up.sh makes once for the settings (cmd/cowboy-cluster-config) and keeps here; cluster-config.sh finds
+          # /config/cluster_config.json and keeps it, as it keeps any config that exists
+          configMap: {name: cowboy-cluster-config}

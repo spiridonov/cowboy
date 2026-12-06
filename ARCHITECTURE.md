@@ -26,14 +26,14 @@ ingest: pkg/workers.IngesterWorker, one next to every Ingester replica, on the r
           SyncOnce:   list the slices after the last one it has (Ingester.ListSlices: the new slices and the finalized prefix),
                       download each adopted slice (one range GET; up to DownloadConcurrency slices are fetched at once and appended in
                       the order of the slices, the streams of a slice at once), resolve labels (IdService.GetStreams), read the progress of
-                      the streams it has not seen (Ingester.GetStreamProgress), append its lines to
-                      the stream files of the local store
+                      the streams it has not seen (Ingester.GetStreamProgress), keep the records of its streams
+                      (made by the Distributor, copied as they are) in the local store, which writes them to a segment every few seconds
           tick:       Ingester.Tick (moves the replicated clock when no slices do)
           flush:      the lines of a stream are cut into runs by rules that read only the slices, their adopted_at, the
                       core's clock and the stream's progress (a run starts at the stream's first unflushed record and ends
                       FlushMaxAge later, at the end of its 12 h window, or when its chunk is ChunkTargetBytes), so every replica cuts the same
                       runs; per closed run: one Loki chunk per window (more if it is large; the key comes from the content)
-                      -> PUT unless it is there -> Indexer.KnownStreams / AddStreams / AddChunks -> Ingester.AdvanceStreams
+                      -> PUT (unless it is there, after a failure or a takeover) -> Indexer.AddUnits (one request for each Indexer shard) -> Ingester.AdvanceStreams
                       (the stream's progress) -> count the run as flushed; then Ingester.FinalizeThrough(F), F = the highest
                       slice that no unflushed run holds a record of
           report:     Ingester.ListReports -> StagingService.ReportSlices(adopted, flushed; batched, one call per StagingService
@@ -58,12 +58,14 @@ reasoning, the numbers and the open questions.
 | Layer | Package | Notes |
 |-------|---------|-------|
 | Commands | `cmd/cowboy/commands` | cobra: `run single-node`, `run node`, `run gateway`. Node discovery flags, JSON logging. |
+| Cluster config | `cmd/cowboy-cluster-config` | Writes the Monstera cluster config (the nodes, the applications and their shard counts) with the replicas of the shards spread evenly over the nodes (`monstera config add-application` does it at random) and the first replica of a shard, which bootstraps its Raft group and so leads it, going round the three nodes of a triple, so that the leaders go round all the nodes. `tools/dev/k8s/up.sh` runs it. |
 | Capacity model | `cmd/cowboy-model` | A separate runnable, no part of the system: arithmetic over the design for a cell given as inputs (traffic, topology, flush parameters). Prints object-store requests and objects, Raft traffic per shard, polls, and disk and memory at the peak; `sweep` reruns a profile with one thing changed (`sweep.go`). The shape of the traffic is a production cell's (`workload.go`); every constant is in `constants.go` with where it came from, every profile in `inputs.go`. |
 | HTTP server | `pkg/server/loki` | `server.go` routes, `decode.go` wire format, `validators.go` request validation, `handler.go` orchestration, `middleware.go`, `metrics.go`. |
 | Wiring | `pkg/cowboy`, `pkg/nodestore` | `NewNonclustered`, `NewGateway`, `NewClustered` (in-process Raft cluster), `ApplicationDescriptors`; `nodestore` is a node's Badger store with its replica prefix registry. One place builds the cores for every mode. |
 | Front-end logic | `pkg/distributor`, `pkg/querier` | Distributor resolves IDs, batches pushes into staging objects and registers each with one write; Querier parses the LogQL subset and merges recent and old reads. |
 | Workers | `pkg/workers` | `IngesterWorker` (on every replica, as `RunReplica`: download to the local store, from the replica's own core, and recent reads from disk; on the leader only, as `RunLeader`: poll and adopt, tick, per-stream flush that builds chunks from disk, slice-mark reports, GC), one per Ingester replica; `StagingGC`; `IdServiceGC`. `pkg/cowboy.ReplicaWorkers` starts a worker for each Ingester core a process hosts and the core closes it. |
-| Local store | `pkg/localstore` | One append-only file per tenant and stream on the replica's disk, records tagged with their slice; cleared at start, compacted when slices die; appends to different streams run at once, and a compaction waits for them. Derived state, never replicated. |
+| Local store | `pkg/localstore` | The records of the streams of a replica (the bytes the Distributor made, with the number of their slice in front), in memory for a few seconds and then in the blocks of shared segment files, merged by level so that a stream has few blocks; compacted when slices die; a record is never read until a flush or a recent read. Derived state, never replicated. |
+| Records | `pkg/record`, `pkg/structmeta` | The lines of one stream, packed and compressed once (snappy) by the Distributor, which every later stage copies; the packed form of a line's structured metadata. |
 | Client seam | `pkg/coreapis` | Generated from `monstera.yaml`: core APIs, adapters, validating wrappers, `...NonclusteredStub` and `...MonsteraStub`. |
 | Cores | `pkg/idservice`, `pkg/stagingservice`, `pkg/ingester`, `pkg/indexer` | Deterministic state machines on `honey` tables. `core.go`, `table_prefixes.go`, tables. |
 | Types | `pkg/corepb` | `*.proto` -> `*.pb.go` + vtproto + `marshal_gen.go` (genmarshal). Hand-written `sharding.go` (`ShardKey()`), `validators.go` (`Validate()`). |
@@ -117,7 +119,7 @@ needs no Ingester layout: the IdService requests that name a partition are route
 
 ## Run modes
 
-* `run single-node`: nonclustered stubs, one process, one Badger store, no Raft. `tools/dev/compose` runs `run node` three times and `run gateway` once in Docker Compose, over a shared object-store volume, and drives it with Loki's load generator (k6 with xk6-loki, `load.sh`, on the host or, with `IN_NETWORK=1`, as a container on the cluster's network). `tools/dev/k8s` runs the same on Kubernetes: a StatefulSet of three nodes, the gateway, a SeaweedFS for the S3 bucket, and the k6 load test as a Job.
+* `run single-node`: nonclustered stubs, one process, one Badger store, no Raft. `tools/dev/compose` runs `run node` three times and `run gateway` once in Docker Compose, over a shared object-store volume, and drives it with Loki's load generator (k6 with xk6-loki, `load.sh`, on the host or, with `IN_NETWORK=1`, as a container on the cluster's network). `tools/dev/k8s` runs the same on Kubernetes: a StatefulSet of three nodes, the gateway, a SeaweedFS for the S3 bucket, and the k6 load test as a Job. `tools/dev/loadgen` is a k6 extension (a Go module of its own) that makes the realistic load of `load-realistic.js`: lines of real kinds, with structured metadata, thousands of tenants, many streams. `tools/dev/compose/bench.sh` runs it on a fresh compose cluster and reports what the cluster spent per GB/s.
 * `run node`: a Monstera node with persisted exclusive cores, serving gRPC. Each Ingester core has a worker next to it
   (`cowboy.Config.Workers()`), so a node is also a client of the cluster (`--monstera-nodes`) and needs the object store
   (`--object-dir`, or an S3 bucket: `--object-s3-bucket`; `pkg/objstore` has a filesystem, an in-memory and an S3 `Bucket`).

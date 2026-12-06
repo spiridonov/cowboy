@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	"github.com/spiridonov/cowboy/pkg/corepb"
+	"github.com/spiridonov/cowboy/pkg/structmeta"
 )
 
 // FilterType is a line filter operator.
@@ -18,17 +19,25 @@ const (
 	FilterNotContains                   // != "text"
 	FilterRegexp                        // |~ "re"
 	FilterNotRegexp                     // !~ "re"
+	// The filters of a line's structured metadata, `| name = "value"` and the others: a label that the line does not have is the empty
+	// string, as it is in Loki.
+	FilterMetaEqual     // | name = "value"
+	FilterMetaNotEqual  // | name != "value"
+	FilterMetaRegexp    // | name =~ "re"
+	FilterMetaNotRegexp // | name !~ "re"
 )
 
 // LineFilter keeps or drops lines.
 type LineFilter struct {
 	Type  FilterType
 	Value string
-	re    *regexp.Regexp
+	// Name is the structured metadata label of a Filter...Meta filter.
+	Name string
+	re   *regexp.Regexp
 }
 
-// Keep reports whether the line passes the filter.
-func (f LineFilter) Keep(line string) bool {
+// Keep reports whether the line passes the filter. meta is the line's structured metadata, packed.
+func (f LineFilter) Keep(line, meta string) bool {
 	switch f.Type {
 	case FilterContains:
 		return strings.Contains(line, f.Value)
@@ -36,15 +45,26 @@ func (f LineFilter) Keep(line string) bool {
 		return !strings.Contains(line, f.Value)
 	case FilterRegexp:
 		return f.re.MatchString(line)
-	default:
+	case FilterNotRegexp:
 		return !f.re.MatchString(line)
+	}
+	v, _ := structmeta.Get(meta, f.Name)
+	switch f.Type {
+	case FilterMetaEqual:
+		return v == f.Value
+	case FilterMetaNotEqual:
+		return v != f.Value
+	case FilterMetaRegexp:
+		return f.re.MatchString(v)
+	default:
+		return !f.re.MatchString(v)
 	}
 }
 
 // ParseQuery parses the subset of LogQL the prototype evaluates itself: a stream
-// selector followed by line filters, for example
+// selector followed by line filters and filters on structured metadata, for example
 //
-//	{app="web", env=~"prod|dev"} |= "error" != "timeout" |~ "code=5.."
+//	{app="web", env=~"prod|dev"} |= "error" != "timeout" |~ "code=5.." | trace_id="4bf92f35"
 //
 // Loki's engine replaces this once it is plugged in.
 func ParseQuery(q string) ([]*corepb.Matcher, []LineFilter, error) {
@@ -160,6 +180,9 @@ func matchesEmpty(re string) bool {
 }
 
 func (p *parser) filter() (LineFilter, error) {
+	if strings.HasPrefix(p.s[p.i:], "|") && !strings.HasPrefix(p.s[p.i:], "|=") && !strings.HasPrefix(p.s[p.i:], "|~") {
+		return p.metaFilter()
+	}
 	var t FilterType
 	switch {
 	case strings.HasPrefix(p.s[p.i:], "|="):
@@ -182,6 +205,48 @@ func (p *parser) filter() (LineFilter, error) {
 	f := LineFilter{Type: t, Value: val}
 	if t == FilterRegexp || t == FilterNotRegexp {
 		if f.re, err = regexp.Compile(val); err != nil {
+			return LineFilter{}, p.errf("bad regular expression %q: %v", val, err)
+		}
+	}
+	return f, nil
+}
+
+// metaFilter reads `| name op "value"`, a filter on a line's structured metadata.
+func (p *parser) metaFilter() (LineFilter, error) {
+	p.i++ // the |
+	p.skipSpace()
+	start := p.i
+	for p.i < len(p.s) && (p.s[p.i] == '_' || unicode.IsLetter(rune(p.s[p.i])) || (p.i > start && unicode.IsDigit(rune(p.s[p.i])))) {
+		p.i++
+	}
+	if p.i == start {
+		return LineFilter{}, p.errf("expected a label name after '|' (only filters on structured metadata are evaluated)")
+	}
+	name := p.s[start:p.i]
+	p.skipSpace()
+	var t FilterType
+	switch {
+	case strings.HasPrefix(p.s[p.i:], "=~"):
+		t, p.i = FilterMetaRegexp, p.i+2
+	case strings.HasPrefix(p.s[p.i:], "!~"):
+		t, p.i = FilterMetaNotRegexp, p.i+2
+	case strings.HasPrefix(p.s[p.i:], "!="):
+		t, p.i = FilterMetaNotEqual, p.i+2
+	case strings.HasPrefix(p.s[p.i:], "=="):
+		t, p.i = FilterMetaEqual, p.i+2
+	case strings.HasPrefix(p.s[p.i:], "="):
+		t, p.i = FilterMetaEqual, p.i+1
+	default:
+		return LineFilter{}, p.errf("expected one of = != =~ !~ after %q", name)
+	}
+	p.skipSpace()
+	val, err := p.str()
+	if err != nil {
+		return LineFilter{}, err
+	}
+	f := LineFilter{Type: t, Name: name, Value: val}
+	if t == FilterMetaRegexp || t == FilterMetaNotRegexp {
+		if f.re, err = regexp.Compile("^(?:" + val + ")$"); err != nil {
 			return LineFilter{}, p.errf("bad regular expression %q: %v", val, err)
 		}
 	}

@@ -1,0 +1,41 @@
+# The dev cluster with a faster object store: `OVERLAY=../k8s-overlays/fast-s3 ./up.sh` in tools/dev/k8s. The SeaweedFS of s3.yaml keeps its data in an emptyDir, on
+# the root volume of the machine it runs on, which is gp3 at 125 MB/s, and at 600 MB/s of pushes (the objects, staging and chunks, are about a fifth of
+# the lines) that volume is full, and the cut of every Distributor waits for it (tools/dev/k8s/README.md). Here the store has four volumes of
+# 250 MB/s of its own (claims that go with the pod), more CPU, and cuts the objects it takes into chunks of 64 MB instead of 4. It is still
+# one pod, and one SeaweedFS: a real object store takes more than that.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../k8s
+patches:
+  - target: {kind: Deployment, name: cowboy-s3}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/securityContext
+        value: {runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001} # the volumes are the user's, as the nodes' are (nodes.yaml)
+      - op: replace
+        path: /spec/template/spec/containers/0/args
+        value: [server, "-dir=/d1,/d2,/d3,/d4", -master.dir=/d1, -filer.maxMB=64, -s3, -s3.port=8333, -master.volumeSizeLimitMB=1024, -volume.max=0]
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value: {requests: {cpu: "8", memory: 4Gi}, limits: {memory: 16Gi}}
+      - op: replace
+        path: /spec/template/spec/containers/0/volumeMounts
+        value: [{name: d1, mountPath: /d1}, {name: d2, mountPath: /d2}, {name: d3, mountPath: /d3}, {name: d4, mountPath: /d4}, {name: meta, mountPath: /data}]
+      - op: replace
+        path: /spec/template/spec/volumes
+        value:
+          - &volume
+            name: d1
+            ephemeral:
+              volumeClaimTemplate:
+                metadata:
+                  labels: {app.kubernetes.io/part-of: cowboy-dev}
+                spec:
+                  accessModes: [ReadWriteOnce]
+                  storageClassName: faster-dont-retain
+                  resources: {requests: {storage: 100Gi}}
+          - {<<: *volume, name: d2}
+          - {<<: *volume, name: d3}
+          - {<<: *volume, name: d4}
+          - {name: meta, emptyDir: {}} # the filer's own store (SeaweedFS puts it in /data)

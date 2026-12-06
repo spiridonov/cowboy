@@ -145,7 +145,9 @@ func workerClock(w *IngesterWorker) int64 {
 }
 
 // fat is a line of about 400 bytes, so that two of them in a stream are a run of 500 bytes.
-func fat(tag string, i int) string { return fmt.Sprintf("%s %d %s", tag, i, strings.Repeat("x", 400)) }
+func fat(tag string, i int) string {
+	return fmt.Sprintf("%s %d %s", tag, i, noise(400, fmt.Sprintf("%s%d", tag, i)))
+}
 
 // entriesIn is how many lines the chunks hold.
 func entriesIn(t *testing.T, m map[string][]byte) int {
@@ -613,6 +615,18 @@ func (c *countingIndexer) AddStreams(ctx context.Context, req *corepb.AddStreams
 	return c.IndexerClientApi.AddStreams(ctx, req, opts...)
 }
 
+// AddUnits is what a flush registers with: the chunks that were new, and the streams that were (as a call of AddStreams counts).
+func (c *countingIndexer) AddUnits(ctx context.Context, req *corepb.AddUnitsRequest, shardID string, opts ...mrpc.CallOption) (*corepb.AddUnitsResponse, error) {
+	resp, err := c.IndexerClientApi.AddUnits(ctx, req, shardID, opts...)
+	if err == nil {
+		c.added.Add(resp.ChunksAdded)
+		if resp.StreamsAdded > 0 {
+			c.addStreams.Add(1)
+		}
+	}
+	return resp, err
+}
+
 // failAdvance is a client of the Ingester that cannot reach the core to record the progress of streams.
 type failAdvance struct{ coreapis.IngesterClientApi }
 
@@ -766,7 +780,7 @@ func TestTwoWorkersWithTheSameParametersAndTheSameStateWriteByteIdenticalChunks(
 	thick := map[string]string{"app": "thick"}
 	var burst []staging.Entry
 	for i := 0; i < 30; i++ {
-		burst = append(burst, staging.Entry{Ts: ts(int64(100 - i)), Line: fmt.Sprintf("burst %02d %s", i, strings.Repeat("y", 40))})
+		burst = append(burst, staging.Entry{Ts: ts(int64(100 - i)), Line: fmt.Sprintf("burst %02d %s", i, noise(40, fmt.Sprint(i)))})
 	}
 	pushes := [][]item{
 		{{"t", across, []staging.Entry{{Ts: edge + 5, Line: "after"}, {Ts: edge - 5, Line: "before"}}}, {"t", thick, burst[:15]}},

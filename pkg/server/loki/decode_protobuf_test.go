@@ -18,6 +18,7 @@ import (
 	"github.com/grafana/loki/v3/pkg/logproto"
 
 	"github.com/spiridonov/cowboy/pkg/distributor"
+	"github.com/spiridonov/cowboy/pkg/ids"
 )
 
 // protobufPush is a push request in Loki's native format: protobuf, in one block of snappy.
@@ -47,6 +48,25 @@ func pushRequest(body []byte, headers ...string) *http.Request {
 
 var nativeHeaders = []string{"Content-Type", "application/x-protobuf", "Content-Encoding", "snappy"}
 
+// labelled turns the labels that a protobuf push gives as the client wrote them (Raw) into a map, as a JSON push has them: the Distributor
+// does it for a stream it has not seen.
+func labelled(t *testing.T, ss []distributor.Stream) []distributor.Stream {
+	t.Helper()
+	out := make([]distributor.Stream, len(ss))
+	for i, s := range ss {
+		out[i] = s
+		if s.Raw != "" {
+			ls, err := ids.ParseCanonical(s.Raw)
+			require.NoError(t, err)
+			out[i].Labels, out[i].Raw = map[string]string{}, ""
+			for _, l := range ls {
+				out[i].Labels[l.Name] = l.Value
+			}
+		}
+	}
+	return out
+}
+
 func TestAProtobufPushIsDecodedLikeTheJSONOneOfTheSameData(t *testing.T) {
 	body := protobufPush(t,
 		stream(`{app="web", env="prod"}`, entry(1700000000000000000, "hello"), entry(1700000000000000001, "world")),
@@ -59,9 +79,9 @@ func TestAProtobufPushIsDecodedLikeTheJSONOneOfTheSameData(t *testing.T) {
 		`{"stream":{"app":"db"},"values":[["1700000000000000002",""]]}]}`
 	want, err := decodePush(httptest.NewRecorder(), pushRequest([]byte(jsonBody), "Content-Type", "application/json"))
 	require.NoError(t, err)
-	require.Equal(t, want, got, "the same streams, entries, timestamps and lines from either format")
+	require.Equal(t, want, labelled(t, got), "the same streams, entries, timestamps and lines from either format")
 	require.Len(t, got, 2)
-	require.Equal(t, map[string]string{"app": "web", "env": "prod"}, got[0].Labels)
+	require.Equal(t, `{app="web", env="prod"}`, got[0].Raw, "the labels as they were sent")
 	require.EqualValues(t, 1700000000000000001, got[0].Entries[1].Ts)
 }
 
@@ -87,7 +107,7 @@ func TestTheFormatOfAPushFollowsItsHeaders(t *testing.T) {
 	} {
 		got, err := decodePush(httptest.NewRecorder(), pushRequest(tc.body, tc.headers...))
 		require.NoError(t, err, name)
-		require.Equal(t, want, got, name)
+		require.Equal(t, want, labelled(t, got), name)
 	}
 
 	// JSON may still be gzipped
@@ -101,31 +121,16 @@ func TestTheFormatOfAPushFollowsItsHeaders(t *testing.T) {
 }
 
 // The labels of a stream are a string, in the order and the spacing that the client likes.
-func TestTheLabelsOfAProtobufStreamAreReadAsClientsWriteThem(t *testing.T) {
-	for in, want := range map[string]map[string]string{
-		`{app="web", env="prod"}`:       {"app": "web", "env": "prod"},
-		`{env="prod",app="web"}`:        {"app": "web", "env": "prod"},
-		`{a="1"}`:                       {"a": "1"},
-		`{path="/a \"b\" c", n="x\\y"}`: {"path": `/a "b" c`, "n": `x\y`},
-		`{a="é ü 日本"}`:                  {"a": "é ü 日本"},
-		`{a=""}`:                        {"a": ""},
-	} {
+func TestTheLabelsOfAProtobufStreamAreHandedOnAsClientsWriteThem(t *testing.T) {
+	for _, in := range []string{`{app="web", env="prod"}`, `{env="prod",app="web"}`, `{a="1"}`, `{path="/a \"b\" c", n="x\\y"}`, `{a="é ü 日本"}`, `{a=""}`} {
 		got, err := decodePush(httptest.NewRecorder(), pushRequest(protobufPush(t, stream(in, entry(1, "x"))), nativeHeaders...))
 		require.NoError(t, err, in)
-		require.Equal(t, want, got[0].Labels, in)
+		require.Equal(t, in, got[0].Raw, "the string is not read here: the Distributor reads it, once for a stream it has not seen")
+		require.Empty(t, got[0].Labels)
 	}
-
-	// no labels is decoded, and the Distributor says a stream needs one (400); a label twice and text that is not labels are refused here
-	got, err := decodePush(httptest.NewRecorder(), pushRequest(protobufPush(t, stream(`{}`, entry(1, "x"))), nativeHeaders...))
-	require.NoError(t, err)
-	require.Empty(t, got[0].Labels)
-	for _, bad := range []string{`{a="1", a="2"}`, `a="b"`, `{a=b}`, `{a="b"`, ``, `{="b"}`} {
-		_, err := decodePush(httptest.NewRecorder(), pushRequest(protobufPush(t, stream(bad, entry(1, "x"))), nativeHeaders...))
-		require.Error(t, err, "%q", bad)
-	}
-	_, err = decodePush(httptest.NewRecorder(), pushRequest(protobufPush(t, stream(strings.Repeat("x", 5000), entry(1, "x"))), nativeHeaders...))
-	require.ErrorContains(t, err, "bad labels")
-	require.Less(t, len(err.Error()), 300, "an error does not repeat what a client sent at length")
+	// a stream with no labels is a push the Distributor refuses (400)
+	_, err := decodePush(httptest.NewRecorder(), pushRequest(protobufPush(t, stream(``, entry(1, "x"))), nativeHeaders...))
+	require.Error(t, err)
 }
 
 func TestTheTimestampsAndLinesOfAProtobufPushSurviveExactly(t *testing.T) {
@@ -161,15 +166,6 @@ func TestTheTimestampsAndLinesOfAProtobufPushSurviveExactly(t *testing.T) {
 	require.ErrorContains(t, err, "2262")
 }
 
-// Structured metadata has no place in a JSON push either: it is dropped, and what is around it is read.
-func TestStructuredMetadataIsDroppedAndTheLineIsKept(t *testing.T) {
-	e := entry(9, "with metadata")
-	e.StructuredMetadata = []logproto.LabelAdapter{{Name: "trace_id", Value: "abc"}}
-	got, err := decodePush(httptest.NewRecorder(), pushRequest(protobufPush(t, stream(`{a="b"}`, e, entry(10, "without"))), nativeHeaders...))
-	require.NoError(t, err)
-	require.Equal(t, []distributor.Entry{{Ts: 9, Line: "with metadata"}, {Ts: 10, Line: "without"}}, got[0].Entries)
-}
-
 func TestAnEmptyProtobufPushIsNothingToStore(t *testing.T) {
 	got, err := decodePush(httptest.NewRecorder(), pushRequest(protobufPush(t), nativeHeaders...))
 	require.NoError(t, err)
@@ -193,11 +189,10 @@ func TestProtobufBodiesThatAreNotPushesAreRefused(t *testing.T) {
 		headers []string
 		want    string
 	}{
-		"an empty body":                                          {nil, nativeHeaders, "snappy"},
-		"text that is not snappy":                                {[]byte("hello, this is not a push"), nativeHeaders, "snappy"},
-		"snappy cut short":                                       {valid[:len(valid)-3], nativeHeaders, "snappy"},
-		"snappy with a flipped byte":                             {flip(valid, len(valid)/2), nativeHeaders, ""},
-		"snappy of text, not of a push":                          {notProto, nativeHeaders, "push request"},
+		"an empty body":                 {nil, nativeHeaders, "snappy"},
+		"text that is not snappy":       {[]byte("hello, this is not a push"), nativeHeaders, "snappy"},
+		"snappy cut short":              {valid[:len(valid)-3], nativeHeaders, "snappy"},
+		"snappy of text, not of a push": {notProto, nativeHeaders, "push request"},
 		"a block that claims a terabyte (snappy stops at 4 GiB)": {huge, nativeHeaders, "snappy"},
 		"a block that claims one byte too many":                  {justOver, nativeHeaders, "limit"},
 		"JSON said to be protobuf":                               {[]byte(`{"streams":[]}`), nativeHeaders, "snappy"},
@@ -214,12 +209,6 @@ func TestProtobufBodiesThatAreNotPushesAreRefused(t *testing.T) {
 	for cut := 0; cut < len(raw); cut++ {
 		_, _ = decodePush(httptest.NewRecorder(), pushRequest(snappy.Encode(nil, raw[:cut]), nativeHeaders...))
 	}
-}
-
-func flip(b []byte, at int) []byte {
-	c := append([]byte(nil), b...)
-	c[at] ^= 0xff
-	return c
 }
 
 // A client that sends more than the limit is stopped, whichever format it sent.

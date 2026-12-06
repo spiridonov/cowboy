@@ -1,0 +1,104 @@
+# SeaweedFS in pieces, so that the object store of a 5 GB/s test is not one process: a master and a filer (the metadata), volume servers (the
+# data, on volumes of their own), and the S3 gateways, which are the `cowboy-s3` Deployment of ../../k8s/s3.yaml with other arguments (the
+# patches in kustomization.yaml). One SeaweedFS process took 17 cores for 2.8 GB/s of pushes, most of it the 18,000 range GETs a second that
+# 24 gateways and 64 shards make, and its PUTs went from 12 ms to 325 ms.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cowboy-s3-backend
+  labels: {app: cowboy-s3-backend}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: cowboy-s3-backend}
+  template:
+    metadata:
+      labels: {app: cowboy-s3-backend}
+    spec:
+      securityContext: {runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+      affinity:
+        podAntiAffinity: # alone on its machine, as far as the other pods of Cowboy go (the rule works both ways)
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector: {matchExpressions: [{key: app, operator: In, values: [cowboy-gateway, cowboy-node, cowboy-s3-volume]}]}
+      containers:
+        - name: master
+          image: chrislusf/seaweedfs:4.56
+          args: [master, -port=9333, -mdir=/data/master, -volumeSizeLimitMB=1024, "-ip=$(POD_IP)"]
+          env: [{name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}]
+          ports: [{name: master, containerPort: 9333}]
+          resources: {requests: {cpu: "1", memory: 1Gi}, limits: {memory: 4Gi}}
+          volumeMounts: [{name: meta, mountPath: /data}]
+        - name: filer
+          image: chrislusf/seaweedfs:4.56
+          args: [filer, "-master=$(POD_IP):9333", -port=8888, "-ip=$(POD_IP)", -maxMB=64, -defaultStoreDir=/data/filer]
+          env: [{name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}]
+          ports: [{name: filer, containerPort: 8888}]
+          readinessProbe:
+            tcpSocket: {port: 8888}
+            periodSeconds: 3
+          resources: {requests: {cpu: "8", memory: 4Gi}, limits: {memory: 16Gi}}
+          volumeMounts: [{name: meta, mountPath: /data}]
+      volumes:
+        - {name: meta, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cowboy-s3-backend
+  labels: {app: cowboy-s3-backend}
+spec:
+  selector: {app: cowboy-s3-backend}
+  ports:
+    - {name: master, port: 9333, targetPort: master}
+    - {name: master-grpc, port: 19333, targetPort: 19333}
+    - {name: filer, port: 8888, targetPort: filer}
+    - {name: filer-grpc, port: 18888, targetPort: 18888}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cowboy-s3-volume
+  labels: {app: cowboy-s3-volume}
+spec:
+  replicas: 8 # four took 4.1 GB/s of pushes (their volumes wrote 320 MB/s each and a PUT took 446 ms); eight took 5.9
+  selector:
+    matchLabels: {app: cowboy-s3-volume}
+  template:
+    metadata:
+      labels: {app: cowboy-s3-volume}
+    spec:
+      securityContext: {runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+      topologySpreadConstraints:
+        - {maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, labelSelector: {matchLabels: {app: cowboy-s3-volume}}}
+      containers:
+        - name: volume
+          image: chrislusf/seaweedfs:4.56
+          args: [volume, "-mserver=cowboy-s3-backend:9333", "-dir=/d1,/d2", -max=0, -port=8080, "-ip=$(POD_IP)"]
+          env: [{name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}]
+          ports: [{name: volume, containerPort: 8080}]
+          readinessProbe:
+            tcpSocket: {port: 8080}
+            periodSeconds: 3
+          resources: {requests: {cpu: "4", memory: 2Gi}, limits: {memory: 8Gi}}
+          volumeMounts: [{name: d1, mountPath: /d1}, {name: d2, mountPath: /d2}]
+      volumes:
+        - name: d1
+          ephemeral:
+            volumeClaimTemplate:
+              metadata:
+                labels: {app.kubernetes.io/part-of: cowboy-dev}
+              spec:
+                accessModes: [ReadWriteOnce]
+                storageClassName: faster-dont-retain
+                resources: {requests: {storage: 100Gi}}
+        - name: d2
+          ephemeral:
+            volumeClaimTemplate:
+              metadata:
+                labels: {app.kubernetes.io/part-of: cowboy-dev}
+              spec:
+                accessModes: [ReadWriteOnce]
+                storageClassName: faster-dont-retain
+                resources: {requests: {storage: 100Gi}}

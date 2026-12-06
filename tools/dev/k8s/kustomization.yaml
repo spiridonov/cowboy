@@ -1,4 +1,4 @@
-# `kubectl apply -n NAMESPACE -k .` (up.sh does, after it makes the namespace and the s3-credentials secret). The manifests name no
+# `kubectl apply -n NAMESPACE -k .` (up.sh does, after it makes the namespace and the cowboy-s3-credentials secret). The manifests name no
 # namespace: it is the one given to kubectl. To run another build of the images, change newTag here (build-push.sh pushes its builds
 # as :dev and as :<git sha>).
 apiVersion: kustomize.config.k8s.io/v1beta1
@@ -12,3 +12,17 @@ resources:
 images:
   - name: spiridonov1/cowboy
     newTag: dev
+# Every object carries this label (and the pods and the volume claims of the nodes, through their templates), and up.sh and down.sh find
+# what is Cowboy's by it: in a namespace that holds other things, down.sh deletes what has the label and nothing else. The selectors do
+# not take it (includeSelectors: false), so they do not change.
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: cowboy-dev
+    includeSelectors: false
+    includeTemplates: true
+# The dev cluster's autoscaler (Karpenter) consolidates machines it finds underutilized, which evicts the pods on them: it killed the pods of
+# two nodes in the last two minutes of a load run, and a node needs about a minute and a half to come back (the volume is attached again
+# first). This annotation, on the pods (the templates of the workloads, as well as on the objects), asks it not to disrupt a machine that
+# one of them runs on, for as long as it runs; delete it with the cluster (./down.sh). The nodes' emptyDir (SeaweedFS) is lost with its pod.
+commonAnnotations:
+  karpenter.sh/do-not-disrupt: "true"

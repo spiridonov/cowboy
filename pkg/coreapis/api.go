@@ -61,6 +61,8 @@ type AddStreamsRequest = mrpc.UpdateRequest[*corepb.AddStreamsRequest]
 type AddStreamsResponse = mrpc.UpdateResponse[*corepb.AddStreamsResponse]
 type AddChunksRequest = mrpc.UpdateRequest[*corepb.AddChunksRequest]
 type AddChunksResponse = mrpc.UpdateResponse[*corepb.AddChunksResponse]
+type AddUnitsRequest = mrpc.UpdateUnshardedRequest[*corepb.AddUnitsRequest]
+type AddUnitsResponse = mrpc.UpdateResponse[*corepb.AddUnitsResponse]
 
 type IdServiceClientApi interface {
 	LookupStreams(ctx context.Context, req *corepb.LookupStreamsRequest, opts ...mrpc.CallOption) (*corepb.LookupStreamsResponse, error)
@@ -100,6 +102,7 @@ type IndexerClientApi interface {
 	SelectChunks(ctx context.Context, req *corepb.SelectChunksRequest, opts ...mrpc.CallOption) (*corepb.SelectChunksResponse, error)
 	AddStreams(ctx context.Context, req *corepb.AddStreamsRequest, opts ...mrpc.CallOption) (*corepb.AddStreamsResponse, error)
 	AddChunks(ctx context.Context, req *corepb.AddChunksRequest, opts ...mrpc.CallOption) (*corepb.AddChunksResponse, error)
+	AddUnits(ctx context.Context, req *corepb.AddUnitsRequest, shardId string, opts ...mrpc.CallOption) (*corepb.AddUnitsResponse, error)
 
 	ListShards(applicationName string) ([]string, error)
 }
@@ -154,4 +157,5 @@ type CowboyIndexerCoreApi interface {
 	SelectChunks(req *SelectChunksRequest, log *slog.Logger) (*SelectChunksResponse, error)
 	AddStreams(req *AddStreamsRequest, log *slog.Logger) (*AddStreamsResponse, error)
 	AddChunks(req *AddChunksRequest, log *slog.Logger) (*AddChunksResponse, error)
+	AddUnits(req *AddUnitsRequest, log *slog.Logger) (*AddUnitsResponse, error)
 }

@@ -140,39 +140,59 @@ func (c *Core) AddStreams(req *coreapis.AddStreamsRequest, log *slog.Logger) (*c
 	if appErr := c.checkUnit(p.GetUnit()); appErr != nil {
 		return &coreapis.AddStreamsResponse{ApplicationError: appErr}, nil
 	}
-
-	// Parse everything first, so a bad stream leaves no partial state.
-	parsed := make([][]ids.Label, len(p.Streams))
-	for i, s := range p.Streams {
-		labels, err := ids.ParseCanonical(s.GetLabels())
-		if err != nil {
-			return &coreapis.AddStreamsResponse{
-				ApplicationError: mrpc.NewError(mrpc.InvalidRequest, fmt.Sprintf("stream %d: %v", i, err)),
-			}, nil
-		}
-		parsed[i] = labels
+	parsed, appErr := parseStreamDefs(p.Streams)
+	if appErr != nil {
+		return &coreapis.AddStreamsResponse{ApplicationError: appErr}, nil
 	}
 
 	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
-	unit := unitID(p.Unit)
+	added, err := c.addStreams(txn, p.Unit, p.Streams, parsed)
+	if err != nil {
+		return nil, err
+	}
+	if err := txn.Commit(); err != nil {
+		return nil, err
+	}
+
+	return &coreapis.AddStreamsResponse{
+		Payload: &corepb.AddStreamsResponse{Added: int32(added)},
+	}, nil
+}
+
+// parseStreamDefs parses the labels of the streams of a request first, so that a bad stream leaves no partial state.
+func parseStreamDefs(streams []*corepb.StreamDef) ([][]ids.Label, *mrpc.Error) {
+	parsed := make([][]ids.Label, len(streams))
+	for i, s := range streams {
+		labels, err := ids.ParseCanonical(s.GetLabels())
+		if err != nil {
+			return nil, mrpc.NewError(mrpc.InvalidRequest, fmt.Sprintf("stream %d: %v", i, err))
+		}
+		parsed[i] = labels
+	}
+	return parsed, nil
+}
+
+// addStreams makes the unit know the streams, in txn, creating the unit on first use, and says how many were new (AddStreams). The labels are
+// parsed.
+func (c *Core) addStreams(txn *store.Txn, ref *corepb.UnitRef, streams []*corepb.StreamDef, parsed [][]ids.Label) (int, error) {
+	unit := unitID(ref)
 	meta, err := c.units.Get(txn, unit)
 	created := false
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
-			return nil, err
+			return 0, err
 		}
-		meta = &corepb.UnitMeta{NextOrdinal: 1, Key: p.Unit.Key}
+		meta = &corepb.UnitMeta{NextOrdinal: 1, Key: ref.Key}
 		created = true
 	}
 
-	// Pick the streams the unit does not have and give them ordinals. Nothing is written
-	// in this loop.
-	seen := make(map[uint64]struct{}, len(p.Streams))
+	// Pick the streams the unit does not have and give them ordinals. Nothing is written in this loop.
+	seen := make(map[uint64]struct{}, len(streams))
 	var fresh []*newStream
 	next := meta.NextOrdinal
-	for i, s := range p.Streams {
+	for i, s := range streams {
 		id := s.GetId()
 		if _, dup := seen[id]; dup {
 			continue
@@ -181,7 +201,7 @@ func (c *Core) AddStreams(req *coreapis.AddStreamsRequest, log *slog.Logger) (*c
 		if !created {
 			ordinal, err := c.streams.LookupID(txn, unit, id)
 			if err != nil {
-				return nil, err
+				return 0, err
 			}
 			if ordinal != 0 {
 				continue
@@ -194,22 +214,15 @@ func (c *Core) AddStreams(req *coreapis.AddStreamsRequest, log *slog.Logger) (*c
 	if created || len(fresh) > 0 {
 		meta.NextOrdinal = next
 		if err := c.units.Set(txn, unit, meta); err != nil {
-			return nil, err
+			return 0, err
 		}
 	}
 	if len(fresh) > 0 {
 		if err := c.streams.Add(txn, unit, fresh); err != nil {
-			return nil, err
+			return 0, err
 		}
 	}
-
-	if err := txn.Commit(); err != nil {
-		return nil, err
-	}
-
-	return &coreapis.AddStreamsResponse{
-		Payload: &corepb.AddStreamsResponse{Added: int32(len(fresh))},
-	}, nil
+	return len(fresh), nil
 }
 
 // KnownStreams says, for each ID in the request and in its order, whether the unit has
@@ -275,42 +288,64 @@ func (c *Core) AddChunks(req *coreapis.AddChunksRequest, log *slog.Logger) (*cor
 	if appErr := c.checkUnit(p.GetUnit()); appErr != nil {
 		return &coreapis.AddChunksResponse{ApplicationError: appErr}, nil
 	}
-
-	for i, s := range p.Streams {
-		for _, chunk := range s.GetChunks() {
-			if chunk == nil || chunk.From > chunk.Through || chunk.Entries <= 0 || chunk.Size <= 0 {
-				return &coreapis.AddChunksResponse{
-					ApplicationError: mrpc.NewError(mrpc.InvalidRequest, fmt.Sprintf("stream %d: bad chunk", i)),
-				}, nil
-			}
-		}
+	if appErr := checkChunks(p.Streams); appErr != nil {
+		return &coreapis.AddChunksResponse{ApplicationError: appErr}, nil
 	}
 
 	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
-	unit := unitID(p.Unit)
+	added, appErr, err := c.addChunks(txn, p.Unit, p.Streams)
+	if err != nil {
+		return nil, err
+	}
+	if appErr != nil {
+		return &coreapis.AddChunksResponse{ApplicationError: appErr}, nil
+	}
+	if err := txn.Commit(); err != nil {
+		return nil, err
+	}
+
+	return &coreapis.AddChunksResponse{Payload: &corepb.AddChunksResponse{Added: added}}, nil
+}
+
+// checkChunks refuses a chunk whose through is before its from, or that has no entries or no bytes.
+func checkChunks(streams []*corepb.StreamChunks) *mrpc.Error {
+	for i, s := range streams {
+		for _, chunk := range s.GetChunks() {
+			if chunk == nil || chunk.From > chunk.Through || chunk.Entries <= 0 || chunk.Size <= 0 {
+				return mrpc.NewError(mrpc.InvalidRequest, fmt.Sprintf("stream %d: bad chunk", i))
+			}
+		}
+	}
+	return nil
+}
+
+// addChunks registers the chunks of the streams in txn and says how many were new (AddChunks). A stream the unit does not know, or a unit
+// that does not exist, is an application error, and nothing is to be committed.
+func (c *Core) addChunks(txn *store.Txn, ref *corepb.UnitRef, streams []*corepb.StreamChunks) (int32, *mrpc.Error, error) {
+	unit := unitID(ref)
 	if _, err := c.units.Get(txn, unit); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			var first uint64
-			if len(p.Streams) > 0 {
-				first = p.Streams[0].GetId()
+			if len(streams) > 0 {
+				first = streams[0].GetId()
 			}
-			return &coreapis.AddChunksResponse{ApplicationError: unknownStream(first, len(p.Streams) > 0)}, nil
+			return 0, unknownStream(first, len(streams) > 0), nil
 		}
-		return nil, err
+		return 0, nil, err
 	}
 
 	// Translate the IDs to the unit's ordinals, which are what the stored chunks are keyed
 	// by. Nothing is written until every stream is known.
-	ordinals := make([]uint32, len(p.Streams))
-	for i, s := range p.Streams {
+	ordinals := make([]uint32, len(streams))
+	for i, s := range streams {
 		ordinal, err := c.streams.LookupID(txn, unit, s.GetId())
 		if err != nil {
-			return nil, err
+			return 0, nil, err
 		}
 		if ordinal == 0 {
-			return &coreapis.AddChunksResponse{ApplicationError: unknownStream(s.GetId(), true)}, nil
+			return 0, unknownStream(s.GetId(), true), nil
 		}
 		ordinals[i] = ordinal
 	}
@@ -318,27 +353,74 @@ func (c *Core) AddChunks(req *coreapis.AddChunksRequest, log *slog.Logger) (*cor
 	// The transaction sees its own writes, so a chunk that comes twice in the request is
 	// found the second time.
 	added := int32(0)
-	for i, s := range p.Streams {
+	for i, s := range streams {
 		for _, chunk := range s.GetChunks() {
 			exists, err := c.chunks.Has(txn, unit, ordinals[i], chunk.From, chunk.Checksum)
 			if err != nil {
-				return nil, err
+				return 0, nil, err
 			}
 			if exists {
 				continue
 			}
 			if err := c.chunks.Add(txn, unit, ordinals[i], chunk); err != nil {
-				return nil, err
+				return 0, nil, err
 			}
 			added++
 		}
 	}
+	return added, nil, nil
+}
 
+// AddUnits adds the streams and the chunks of many units of this shard in one update (AddStreams, then AddChunks, for each unit): what a
+// flush of a few thousand runs registers is one commit, not one or two for each unit. It is applied whole or not at all: a unit that is not
+// this shard's, a stream whose labels do not parse, a bad chunk, or a chunk of a stream that neither the unit nor its batch defines is an
+// application error, and nothing is written. The response says how many streams and how many chunks were new.
+func (c *Core) AddUnits(req *coreapis.AddUnitsRequest, log *slog.Logger) (*coreapis.AddUnitsResponse, error) {
+	p := req.Payload
+	fail := func(appErr *mrpc.Error) (*coreapis.AddUnitsResponse, error) {
+		return &coreapis.AddUnitsResponse{ApplicationError: appErr}, nil
+	}
+	parsed := make([][][]ids.Label, len(p.Units))
+	for i, u := range p.Units {
+		if appErr := c.checkUnit(u.GetUnit()); appErr != nil {
+			return fail(appErr)
+		}
+		var appErr *mrpc.Error
+		if parsed[i], appErr = parseStreamDefs(u.Streams); appErr != nil {
+			return fail(appErr)
+		}
+		if appErr := checkChunks(u.Chunks); appErr != nil {
+			return fail(appErr)
+		}
+	}
+
+	txn := c.badgerStore.Update(req.Index)
+	defer txn.Discard()
+
+	var streamsAdded, chunksAdded int32
+	for i, u := range p.Units {
+		if len(u.Streams) > 0 {
+			n, err := c.addStreams(txn, u.Unit, u.Streams, parsed[i])
+			if err != nil {
+				return nil, err
+			}
+			streamsAdded += int32(n)
+		}
+		if len(u.Chunks) > 0 {
+			n, appErr, err := c.addChunks(txn, u.Unit, u.Chunks)
+			if err != nil {
+				return nil, err
+			}
+			if appErr != nil {
+				return fail(appErr)
+			}
+			chunksAdded += n
+		}
+	}
 	if err := txn.Commit(); err != nil {
 		return nil, err
 	}
-
-	return &coreapis.AddChunksResponse{Payload: &corepb.AddChunksResponse{Added: added}}, nil
+	return &coreapis.AddUnitsResponse{Payload: &corepb.AddUnitsResponse{StreamsAdded: streamsAdded, ChunksAdded: chunksAdded}}, nil
 }
 
 // SelectChunks returns, for every stream of the unit that matches all matchers, the chunks

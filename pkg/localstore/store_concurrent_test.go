@@ -24,8 +24,8 @@ func allLines(t *testing.T, s *Store, k Key) []chunk.Entry {
 // streams are done in cannot show.
 func TestAppendsToDifferentStreamsAtOnceStoreWhatOneAtATimeStores(t *testing.T) {
 	const streams, slices = 48, 30
-	// runs that close by age (100 ns after their first record) and by size, and blocks small enough to be measured
-	p := Params{MaxAge: 4000, Window: 1 << 40, TargetBytes: 1500, BlockBytes: 300}
+	// runs that close by age and by size
+	p := Params{MaxAge: 4000, Window: 1 << 40, TargetBytes: 1500}
 	key := func(i int) Key { return Key{"t", ids.StreamID(uint64(i+1) * 0x9E3779B97F4A7C15)} }
 	at := func(seq uint64) int64 { return int64(seq) * 1000 }
 
@@ -97,7 +97,7 @@ func TestTheSameRecordAppendedAtOnceIsStoredOnce(t *testing.T) {
 	}
 	wg.Wait()
 	require.Equal(t, rec, allLines(t, s, k))
-	require.Equal(t, int64(len(encode(1, rec))), s.Stats().Bytes)
+	require.Equal(t, diskBytes(t, s), s.Stats().Bytes)
 }
 
 // A compaction rewrites a file while appends go on to the others and to the same one: no record that has to stay is lost or doubled.

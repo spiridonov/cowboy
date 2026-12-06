@@ -79,7 +79,7 @@ func (r *ingesterRecent) queryShard(ctx context.Context, shardID, tenant string,
 				order = append(order, rs.Id)
 			}
 			for _, e := range rs.Entries {
-				sr.Entries = append(sr.Entries, chunk.Entry{Ts: e.Ts, Line: e.Line})
+				sr.Entries = append(sr.Entries, chunk.Entry{Ts: e.Ts, Line: e.Line, Meta: string(e.Meta)})
 			}
 		}
 		if len(resp.NextCursor) == 0 {

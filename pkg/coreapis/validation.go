@@ -287,3 +287,10 @@ func (v *CowboyIndexerValidatingCore) AddChunks(req *AddChunksRequest, log *slog
 	}
 	return v.core.AddChunks(req, log)
 }
+
+func (v *CowboyIndexerValidatingCore) AddUnits(req *AddUnitsRequest, log *slog.Logger) (*AddUnitsResponse, error) {
+	if err := req.Payload.Validate(); err != nil {
+		return &AddUnitsResponse{ApplicationError: mrpc.NewError(mrpc.InvalidRequest, err.Error())}, nil
+	}
+	return v.core.AddUnits(req, log)
+}

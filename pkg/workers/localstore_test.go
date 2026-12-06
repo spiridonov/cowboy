@@ -3,9 +3,7 @@ package workers
 import (
 	"context"
 	"io/fs"
-	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -29,8 +27,8 @@ func filesUnder(t *testing.T, dir string) []string {
 	return out
 }
 
-// The lines are on the disk, one file per tenant and stream, and a recent read is answered from there: take a file away and
-// its stream is gone from the answer, which it could not be if the lines were also held in memory.
+// The lines are on the disk, in a segment that holds many streams, and a recent read is answered from there: once the segment is written
+// nothing is held in memory but the index, so a read that works is a read of the file.
 func TestLinesAreOnDiskAndRecentReadsComeFromThere(t *testing.T) {
 	r := newRig(t, 1, nil)
 	r.push(fiveStreams()...)
@@ -40,12 +38,14 @@ func TestLinesAreOnDiskAndRecentReadsComeFromThere(t *testing.T) {
 
 	require.Equal(t, 5, st.Stats().Streams)
 	require.NotZero(t, st.Stats().Bytes)
-	files := filesUnder(t, st.Dir())
-	require.Len(t, files, 5, "one file per stream")
-	require.Len(t, r.recent("t", anyApp, 0, 1<<62), 5)
-
-	require.NoError(t, os.Remove(files[0]))
-	require.Len(t, r.recent("t", anyApp, 0, 1<<62), 4, "the read goes to the disk")
+	require.Len(t, r.recent("t", anyApp, 0, 1<<62), 5, "from memory, until the records are sealed")
+	n, err := st.Seal()
+	require.NoError(t, err)
+	require.Positive(t, n)
+	require.Zero(t, st.Stats().Waiting, "nothing waits in memory")
+	require.Len(t, filesUnder(t, st.Dir()), 1, "one file for all the streams")
+	require.Equal(t, 1, st.Stats().Segments)
+	require.Len(t, r.recent("t", anyApp, 0, 1<<62), 5, "and the read is of that file")
 }
 
 // The data of slices that the core no longer lists stops being served after the retain period, and the disk is given back by
@@ -108,7 +108,7 @@ func TestFlushedLinesLeaveTheDiskAfterTheRetainPeriod(t *testing.T) {
 	})
 	w := r.workers[0]
 	ctx := context.Background()
-	big := strings.Repeat("b", 600)
+	big := noise(600, "b")
 	r.push(item{"t", map[string]string{"app": "thick"}, []staging.Entry{se(0, big)}}, item{"t", map[string]string{"app": "thin"}, []staging.Entry{se(0, "small")}})
 	r.syncAll()
 	st, _ := w.localStore()

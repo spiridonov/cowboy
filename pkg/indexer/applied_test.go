@@ -44,6 +44,12 @@ func TestCore_EveryUpdateRecordsItsLogIndex(t *testing.T) {
 			require.NoError(t, err)
 			return r.ApplicationError
 		}},
+		{"AddUnits", func(i uint64) *mrpc.Error {
+			r, err := c.AddUnits(&coreapis.AddUnitsRequest{Index: i, Payload: &corepb.AddUnitsRequest{Units: []*corepb.UnitBatch{
+				{Unit: unitRef("u", 1), Streams: []*corepb.StreamDef{streamDef(2, map[string]string{"a": "b"})}, Chunks: []*corepb.StreamChunks{streamChunks(2, chunkRef(0, 1, 1))}}}}}, nil)
+			require.NoError(t, err)
+			return r.ApplicationError
+		}},
 	}
 	index := uint64(100)
 	for _, u := range updates {

@@ -29,7 +29,9 @@
 !tools/dev/compose/Dockerfile
 !tools/dev/compose/compose.yaml
 !tools/dev/compose/load.js
+!tools/dev/compose/load-realistic.js
 !tools/dev/k8s/*.yaml
+!tools/dev/k8s-overlays/**/*.yaml
 
 # Tooling config
 !.golangci.yml

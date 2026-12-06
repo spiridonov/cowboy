@@ -1,19 +1,19 @@
 # The object store of a dev cluster: SeaweedFS with its S3 API, one pod, on the disk of the node it runs on (an emptyDir, so what it holds
 # goes with the pod: the staging objects are short lived, and the chunks are what a restart would lose). It is not S3: for the throughput of
-# a real store, point config.yaml at one. The keys are the s3-credentials secret, the same ones the nodes and the gateway use.
+# a real store, point config.yaml at one. The keys are the cowboy-s3-credentials secret, the same ones the nodes and the gateway use.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: s3
-  labels: {app: s3}
+  name: cowboy-s3
+  labels: {app: cowboy-s3}
 spec:
   replicas: 1
   strategy: {type: Recreate}
   selector:
-    matchLabels: {app: s3}
+    matchLabels: {app: cowboy-s3}
   template:
     metadata:
-      labels: {app: s3}
+      labels: {app: cowboy-s3}
     spec:
       containers:
         - name: seaweedfs
@@ -26,7 +26,7 @@ spec:
             - -master.volumeSizeLimitMB=1024
             - -volume.max=0
           envFrom:
-            - secretRef: {name: s3-credentials} # AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY: the one identity of the store
+            - secretRef: {name: cowboy-s3-credentials} # AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY: the one identity of the store
           ports:
             - {name: s3, containerPort: 8333}
           readinessProbe:
@@ -44,9 +44,9 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: s3
-  labels: {app: s3}
+  name: cowboy-s3
+  labels: {app: cowboy-s3}
 spec:
-  selector: {app: s3}
+  selector: {app: cowboy-s3}
   ports:
     - {name: s3, port: 8333, targetPort: s3}

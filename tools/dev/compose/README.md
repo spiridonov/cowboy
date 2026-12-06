@@ -40,6 +40,49 @@ with `flog`, under label sets of a configurable cardinality, and pushes them to 
 is built with `xk6` at pinned versions. It runs inside the compose network, from the `k6` service (its image is built from the Dockerfile, so
 this too needs only Docker), or on the host, with a `bin/k6` that `build-k6.sh` builds (it needs Go; about a minute):
 
+The same k6 also has `load-realistic.js`, for a load that looks like a production cell's (lines of nine kinds of services, thousands of tenants of every
+size, many streams, thick and thin): it uses the extension in `../loadgen` and is meant for the cluster (`../k8s`, "The realistic load"), though
+`k6 run load-realistic.js` with `TOTAL_STREAMS=20000 TENANTS=300 MBPS=5` pushes it to a single node. xk6-loki's lines are 150 B of repetitive access logs, which
+is what makes its numbers the best case.
+
+### What the cluster costs per GB/s: `bench.sh`
+
+`./bench.sh` makes a cluster from nothing, pushes the realistic load (`load-realistic.js`, with structured metadata) at a rate for a few
+minutes, and reports, over a window in the middle of the push, what the processes used per GB/s of what was received (lines and metadata, as
+Loki's distributors count it): CPU of the nodes and the gateway, resident memory, the bytes the processes write, the writes the virtual
+machine's disk completes (what a cloud volume would count as IOPS; it includes the object store, which is a directory here), what the local
+store wrote (segments, MB/s) and how many Raft commits there were. Each run keeps its snapshots and 30 s CPU profiles of the three nodes and
+the gateway in `.bench/<label>/`. It is the measure the work on the cost per GB/s goes by (DESIGN.md, 8):
+
+```bash
+./bench.sh                                            # 80 MB/s of lines and 96,000 streams, 4 minutes (the streams are 1.2M for each GB/s, a production cell's)
+MBPS=60 TOTAL_STREAMS=72000 VUS=500 LABEL=mine ./bench.sh
+COWBOY_IMAGE=cowboy:base K6_IMAGE=cowboy-k6:base STRUCTURED=0 ./bench.sh   # the images of an older tree, which has no structured metadata
+```
+
+Do not build or test in the middle of a run: the CPU of the machine is what it measures. The machine is one Docker VM (14 CPUs and 7.7 GB on the
+laptop it was made on), so the rate it can take is limited by its disk, about 280 MB/s of writes, and by its memory, and the figures per GB/s are
+those of a few hundred cores' worth of idle control loops spread over little traffic: they are the same for two builds, and that is what they are for.
+
+
+What each change took, measured with it (60 MB/s of lines asked for, 72,000 streams, 90 s of flush age, cores for each GB/s of lines and metadata received; the first rows have four
+shards of the Ingester, the last ones two, which is a rate for each shard nearer a cell's):
+
+| change | received MB/s | cores / GB/s (nodes + gateway) | what it was |
+|---|---|---|---|
+| the tree before this work (no structured metadata, 22 MB/s: all the machine's disk takes) | 22.5 | 85 (75 + 10) | a file for each stream, a write for each slice of it: 16,000 writes a second of 12 KiB |
+| segments, records of snappy made on the node, structured metadata | 66 | 40 (31 + 9) | a few writes a second; the lines are compressed again on every replica |
+| the records made once by the Distributor, copied by the replicas | 67 | 30 (22 + 8) | no line is read, or compressed again, on a replica until a flush |
+| a push read without a copy of its lines, labels found by the string a client sent | 69 | 23 (17 + 6) | a fifth of the gateway's CPU was the generated decoder and its allocations |
+| leaders only merge, no HEAD for a chunk, no copy of a run that is in order, a flush every 5 s, a sync every 250 ms | 69 | 22 (16 + 5) | |
+| two Ingester shards, one Indexer and one StagingService shard, not four, two, two | 70 | 20 (15 + 5) | fewer shards that are busier: less idle work for each GB/s |
+| one Indexer commit for each shard of a flush, not for each tenant (`AddUnits`) | 73 | 18 (13 + 5) | the Indexer was 72% of the commits of the cluster |
+| records kept as they came, a run read into one buffer, the Loki entry of a chunk reused | 72 | 17.0 (12 + 5) | |
+| the same, 14.5 minutes (`SAMPLE=30`, `PROFILE=0`) | 68 | 17.5 (12 + 5) | no failure; the memory is flat |
+| the gateway with `GOGC=400` (and a limit), the same load | 75 | 16 (12 + 5) | p99 of a push 410 ms; no failure |
+| the same with a flush age of an hour (no chunk is built in the window: what receiving and keeping the records costs) | 75 | 11 (7 + 5) | `FLUSH_MAX_AGE=1h` |
+| the same, two nodes stopped and started one after the other under the load | 56 | 12 (8 + 5) | 5 failed pushes of 269,000 |
+
 ```bash
 ./load.sh                                          # 40 push requests a second for a minute; no queries
 VUS=64 RATE=200 APPS=1 PODS=1 DURATION=5m ./load.sh
@@ -109,6 +152,12 @@ Set these in the environment (or an `.env` file next to `compose.yaml`):
 | `PARTITION_STREAMS` | `100000` | Active streams one IdService partition is for. The limits and this are the same on every node and the gateway, because a request carries the partition count its sender assumes and the IdService refuses another. |
 
 Metrics (Prometheus): gateway `localhost:2120`, nodes `localhost:2121` to `2123`. Logs are JSON: `docker compose logs -f node-1`.
+
+The Go profiler is on too, `--pprof-listen-addr=:6060` in each container: gateway `localhost:6060`, nodes `localhost:6061` to `6063`. What a
+process spends its CPU on: `go tool pprof -top http://localhost:6061/debug/pprof/profile?seconds=30` (or `-http=:8080` for a graph), and
+the goroutines with `curl localhost:6061/debug/pprof/goroutine?debug=1`. To see the CPU a node keeps using after a load is over (DESIGN.md
+R26), run `IN_NETWORK=1 VUS=800 RATE=1600 INSTANCES=64 DURATION=5m ./load.sh`, wait, and profile the node that leads the Ingester shards
+(`docker stats` shows which one stays busy): on a laptop it went from 13% of a core when fresh to a flat 47%.
 
 ## Start over
 

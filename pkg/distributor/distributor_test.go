@@ -15,6 +15,8 @@ import (
 
 	"github.com/evrblk/monstera/cluster"
 	mrpc "github.com/evrblk/monstera/rpc"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/spiridonov/cowboy/pkg/coreapis"
@@ -32,16 +34,24 @@ import (
 type spyIds struct {
 	coreapis.IdServiceClientApi
 	lookups, resolves, touches atomic.Int64
-	touched                    atomic.Int64 // streams in all touches
+	touched                    atomic.Int64                  // streams in all touches
+	gate                       atomic.Pointer[chan struct{}] // if set, LookupStreams waits for it to close
+	failResolves               atomic.Int64                  // the next this many ResolveStreams calls fail
 }
 
 func (s *spyIds) LookupStreams(ctx context.Context, r *corepb.LookupStreamsRequest, o ...mrpc.CallOption) (*corepb.LookupStreamsResponse, error) {
 	s.lookups.Add(1)
+	if g := s.gate.Load(); g != nil {
+		<-*g
+	}
 	return s.IdServiceClientApi.LookupStreams(ctx, r, o...)
 }
 
 func (s *spyIds) ResolveStreams(ctx context.Context, r *corepb.ResolveStreamsRequest, o ...mrpc.CallOption) (*corepb.ResolveStreamsResponse, error) {
 	s.resolves.Add(1)
+	if s.failResolves.Add(-1) >= 0 {
+		return nil, errors.New("the IdService is not there")
+	}
 	return s.IdServiceClientApi.ResolveStreams(ctx, r, o...)
 }
 
@@ -1070,4 +1080,131 @@ func (b *barrierBucket) Put(ctx context.Context, k string, d []byte) error {
 		return errors.New("the PUTs of the cut were not under way together")
 	}
 	return b.Bucket.Put(ctx, k, d)
+}
+
+// The default size at which a buffer is cut is the 128 MiB that DESIGN.md 8 sizes the cell with. A smaller one cuts more often than the
+// interval wherever a Distributor takes more than that in an interval, and each cut is an object, a registration and a read of the slice
+// of every Ingester shard that overlaps it (DESIGN.md R2).
+func TestTheDefaultCutIs128MiB(t *testing.T) {
+	d := mustNew(t, Config{IdService: newIdService(t, idservice.Config{}), Staging: newStagingService(t), Bucket: objstore.NewMemory()})
+	defer d.Close()
+	require.EqualValues(t, 128<<20, d.cfg.FlushBytes)
+	require.EqualValues(t, DefaultFlushBytes, d.cfg.FlushBytes)
+	require.EqualValues(t, 250*time.Millisecond, d.cfg.FlushInterval)
+}
+
+// A buffer is cut when it holds FlushBytes, whatever its interval: a push that fills it is acknowledged long before the interval ends,
+// and one that does not waits for the interval.
+func TestABufferIsCutAtFlushBytesBeforeTheInterval(t *testing.T) {
+	f := newFixture(t, func(c *Config) { c.FlushInterval = time.Hour; c.FlushBytes = 1 << 10 })
+
+	small := make(chan error, 1)
+	go func() { small <- f.d.Push(context.Background(), "t", one(lbl(1), 1, "a")) }()
+	select {
+	case err := <-small:
+		t.Fatalf("a push under FlushBytes was acknowledged before the interval ended: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	big := make(chan error, 1)
+	go func() { big <- f.d.Push(context.Background(), "t", one(lbl(2), 2, strings.Repeat("x", 2<<10))) }()
+	select {
+	case err := <-big:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the buffer was not cut when it held FlushBytes")
+	}
+	require.NoError(t, <-small, "the small push is in the same cut")
+}
+
+// The metrics tell a push that the cache had its stream from one the IdService had to be asked about, and show the cuts: the first push of a
+// stream misses and the second hits, the IdService is called once, and a cut is counted with its stages.
+func TestMetricsShowTheCacheTheIdServiceAndTheCut(t *testing.T) {
+	RegisterMetrics(prometheus.NewRegistry()) // registers without a clash
+	f := newFixture(t, nil)
+	hit0 := testutil.ToFloat64(streamCache.WithLabelValues("hit"))
+	miss0 := testutil.ToFloat64(streamCache.WithLabelValues("miss"))
+	created0 := testutil.ToFloat64(streamsResolved.WithLabelValues("created"))
+	cuts0 := testutil.CollectAndCount(cutSeconds)
+	pushes0 := testutil.CollectAndCount(cutPushes)
+
+	require.NoError(t, f.d.Push(context.Background(), "t", one(lbl(7), 1, "first")))
+	require.NoError(t, f.d.Push(context.Background(), "t", one(lbl(7), 2, "second")))
+
+	require.EqualValues(t, 1, testutil.ToFloat64(streamCache.WithLabelValues("miss"))-miss0, "the first push of a stream is a miss")
+	require.EqualValues(t, 1, testutil.ToFloat64(streamCache.WithLabelValues("hit"))-hit0, "the second is a hit")
+	require.EqualValues(t, 1, testutil.ToFloat64(streamsResolved.WithLabelValues("created"))-created0, "and the stream was made once")
+	require.GreaterOrEqual(t, testutil.CollectAndCount(cutSeconds), cuts0, "the stages of a cut are there")
+	require.GreaterOrEqual(t, testutil.CollectAndCount(cutPushes), pushes0)
+	require.EqualValues(t, 0, testutil.ToFloat64(pushesInFlight), "no push is left in the Distributor")
+}
+
+// Pushes that need a stream nobody has the ID of yet ask the IdService once, not once each: the first looks it up and creates it, the others
+// wait for it and find it in the cache. Without that, a cold cache under many concurrent pushes turns into one resolve (an update of a Raft
+// group) for every push, they queue for seconds, and more pushes come in meanwhile (DESIGN.md R27).
+func TestPushesThatNeedTheSameNewStreamAskTheIdServiceOnce(t *testing.T) {
+	f := newFixture(t, nil)
+	gate := make(chan struct{})
+	f.ids.gate.Store(&gate) // the first lookup is held, so that the others are in the Distributor, waiting for it
+	const pushes = 50
+	errs := make(chan error, pushes)
+	for i := 0; i < pushes; i++ {
+		go func() {
+			errs <- f.d.Push(context.Background(), "t", one(lbl(1), int64(i+1), fmt.Sprintf("line %d", i)))
+		}()
+	}
+	require.Eventually(t, func() bool { return f.ids.lookups.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+	time.Sleep(100 * time.Millisecond) // the others have found the stream in flight
+	close(gate)
+	for i := 0; i < pushes; i++ {
+		require.NoError(t, <-errs)
+	}
+	require.EqualValues(t, 1, f.ids.lookups.Load(), "one lookup for %d pushes of one stream", pushes)
+	require.EqualValues(t, 1, f.ids.resolves.Load(), "and one stream made")
+	require.Equal(t, 1, f.d.CacheLen())
+	require.Len(t, f.d.flights, 0, "no flight is left")
+}
+
+// If the push that is finding a stream does not, the ones that wait for it ask themselves: one failed push does not fail the others.
+func TestAFailedResolveDoesNotFailThePushesThatWaitForIt(t *testing.T) {
+	f := newFixture(t, nil)
+	gate := make(chan struct{})
+	f.ids.gate.Store(&gate)
+	f.ids.failResolves.Store(1) // the first resolve fails
+	errs := make(chan error, 3)
+	for i := 0; i < 3; i++ {
+		go func() { errs <- f.d.Push(context.Background(), "t", one(lbl(2), int64(i+1), "x")) }()
+	}
+	require.Eventually(t, func() bool { return f.ids.lookups.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	close(gate)
+	failed := 0
+	for i := 0; i < 3; i++ {
+		if err := <-errs; err != nil {
+			failed++
+		}
+	}
+	require.Equal(t, 1, failed, "the push that asked and was refused fails, and the two that waited for it ask again and are served")
+	require.EqualValues(t, 2, f.ids.resolves.Load())
+	require.Len(t, f.d.flights, 0)
+}
+
+// A push that waits for a stream does not wait longer than its own context says.
+func TestAPushThatWaitsForAStreamStopsWhenItsContextEnds(t *testing.T) {
+	f := newFixture(t, nil)
+	gate := make(chan struct{})
+	f.ids.gate.Store(&gate)
+	done := make(chan error, 1)
+	go func() { done <- f.d.Push(context.Background(), "t", one(lbl(3), 1, "owner")) }()
+	require.Eventually(t, func() bool { return f.ids.lookups.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := f.d.Push(ctx, "t", one(lbl(3), 2, "waiter"))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(start), 2*time.Second)
+
+	close(gate)
+	require.NoError(t, <-done)
 }

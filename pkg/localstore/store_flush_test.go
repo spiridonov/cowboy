@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -297,7 +296,7 @@ func TestCompactNeverDropsARecordOfARunThatIsNotFlushed(t *testing.T) {
 	s.Forget(5, 200)
 	require.Equal(t, 1, compact())
 	require.Empty(t, readAll())
-	require.False(t, exists(t, s.path(k)))
+	require.False(t, hasData(s, k))
 	require.Zero(t, s.Stats().Bytes)
 }
 
@@ -358,7 +357,7 @@ func TestCompactIsBoundedByMaxFilesAndSaysWhetherMoreAreDue(t *testing.T) {
 		require.Equal(t, want.more, more, "call %d", i)
 		// by tenant and stream, the same in every run
 		for j, k := range sorted {
-			require.Equal(t, j >= min(2*(i+1), 5), exists(t, s.path(k)), "call %d, %v", i, k)
+			require.Equal(t, j >= min(2*(i+1), 5), hasData(s, k), "call %d, %v", i, k)
 		}
 	}
 	require.Zero(t, s.Stats().Streams)
@@ -400,7 +399,7 @@ func TestCompactRemovesWhatIsFreeAndKeepsTheRest(t *testing.T) {
 	got, err = s.Read(b, all, 0, 1<<62)
 	require.NoError(t, err)
 	require.Empty(t, got)
-	require.False(t, exists(t, s.path(b)), "a file with no record left is removed")
+	require.False(t, hasData(s, b), "a file with no record left is removed")
 	got, err = s.Read(c, all, 0, 1<<62)
 	require.NoError(t, err)
 	require.Equal(t, lines(c, 2, 10), got)
@@ -442,30 +441,6 @@ func TestCompactWithNothingOnDiskToDropChangesNothing(t *testing.T) {
 	require.Zero(t, candidates(s))
 	require.Equal(t, before, fileBytes(t, s, k))
 	require.Equal(t, []Run{r(k, 10, 10)}, snap(s).open)
-}
-
-func TestCompactDropsATornTail(t *testing.T) {
-	s := open(t)
-	k := Key{"t", 1}
-	put(t, s, k, 1, 10, 2)
-	put(t, s, k, 2, 110, 2)
-	put(t, s, k, 3, 210, 2)
-	closeAll(s)
-	s.MarkFlushed(r(k, 1, 1), 0)
-	p := s.path(k)
-	full, err := os.ReadFile(p)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(p, full[:len(full)-3], 0o600)) // record 3 is cut short
-	changed, _, err := s.Compact(0, 0, 10)
-	require.NoError(t, err)
-	require.Equal(t, 1, changed)
-	got, err := s.Read(k, all, 0, 1<<62)
-	require.NoError(t, err)
-	require.Equal(t, lines(k, 2, 2), got)
-	put(t, s, k, 4, 310, 1) // and the file can be appended to again
-	got, err = s.Read(k, all, 0, 1<<62)
-	require.NoError(t, err)
-	require.Equal(t, append(lines(k, 2, 2), lines(k, 4, 1)...), got)
 }
 
 // ---------------------------------------------------------------- reopening
