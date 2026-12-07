@@ -216,8 +216,7 @@ func StartCluster(cfg ClusterConfig) (*Cluster, error) {
 		cl.Nodes = append(cl.Nodes, node)
 	}
 
-	clientCfg := monstera.DefaultClientConfig()
-	clientCfg.Zone = cfg.ClientZone
+	clientCfg := ClientConfig(cfg.ClientZone)
 	cl.Client = monstera.NewMonsteraClient(monstera.NewStaticClusterConfigProvider(cc), cl.Transport, clientCfg)
 	if err := cl.Client.Start(context.Background()); err != nil {
 		cl.Stop()

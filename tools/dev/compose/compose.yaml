@@ -52,6 +52,7 @@ services:
       - --partition-streams=${PARTITION_STREAMS:-100000}
       - --flush-max-age=${FLUSH_MAX_AGE:-10s}
       - --local-retain=${LOCAL_RETAIN:-10s}
+      - --follower-merge-levels=${FOLLOWER_MERGE_LEVELS:-0}
     depends_on: &after-config
       config:
         condition: service_completed_successfully
@@ -90,6 +91,7 @@ services:
       - --partition-streams=${PARTITION_STREAMS:-100000}
       - --flush-max-age=${FLUSH_MAX_AGE:-10s}
       - --local-retain=${LOCAL_RETAIN:-10s}
+      - --follower-merge-levels=${FOLLOWER_MERGE_LEVELS:-0}
     depends_on: *after-config
     volumes:
       - node-2-data:/data
@@ -122,6 +124,7 @@ services:
       - --partition-streams=${PARTITION_STREAMS:-100000}
       - --flush-max-age=${FLUSH_MAX_AGE:-10s}
       - --local-retain=${LOCAL_RETAIN:-10s}
+      - --follower-merge-levels=${FOLLOWER_MERGE_LEVELS:-0}
     depends_on: *after-config
     volumes:
       - node-3-data:/data

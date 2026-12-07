@@ -173,6 +173,24 @@ applied (DESIGN.md M8): `monstera_raft_replayed_updates_skipped_total` of the no
 ready again after about half a minute, and in a run of 200 pushes a second with a node killed, no push failed (a few hundred were late,
 the shards it led electing new leaders). Do it to one node at a time: with two of the three down, every shard is without a quorum.
 
+### What a change of leader costs: `failover.sh`
+
+`./failover.sh` makes a cluster from nothing, pushes the realistic load (`load-realistic.js`) until the nodes hold a full window of records (flush age plus
+retain), kills the node that leads the most Ingester shards (`MODE=stop` for a SIGTERM and the grace the nodes have), starts it again a minute later, and
+prints for each shard that lost its leader how long the new leader's worker took to start, poll, tick and flush (`cowboy_ingester_leader_phase_timestamp_seconds`),
+the gaps in what the shard adopted and flushed, how far the finalized slices fell behind, the segments the new leader inherited and how long it took to
+merge them, what its flush read in the meantime, the pushes that failed, and whether every staging object was released after the load. The metrics
+of the nodes are in `../../../.bench/<label>/metrics-*.log` (a sample a second) and `REPORT=1 LABEL=<label> ./failover.sh` prints the report again.
+
+```bash
+./failover.sh                                   # 30 MB/s, 5 min of flush age and 1 min of retain: about 20 minutes with the drain after the load
+FLUSH_MAX_AGE=10m MODE=stop VICTIM=node-2 ./failover.sh
+FOLLOWER_MERGE_LEVELS=1 ./failover.sh           # followers merge level 0, so the new leader finds few segments (a third more volume writes)
+```
+
+The cluster is the three nodes of the machine, and the machine's memory is small (7.7 GB): a longer window or a faster load stops k6 (exit 137), and then the report
+measures the machine. The cluster in Kubernetes has the same script, `../k8s/failover.sh`.
+
 ## What it is not
 
 It is a way to run the system and to put load on it, not a measurement of a deployment: the object store is a local volume, and the

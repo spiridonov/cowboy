@@ -239,7 +239,7 @@ func main() {
 	} else {
 		clientTransport = nodeTransport
 	}
-	monsteraClient := monstera.NewMonsteraClient(monstera.NewStaticClusterConfigProvider(clusterConfig), clientTransport, monstera.DefaultClientConfig())
+	monsteraClient := monstera.NewMonsteraClient(monstera.NewStaticClusterConfigProvider(clusterConfig), clientTransport, cowboy.ClientConfig(""))
 	if err := monsteraClient.Start(context.Background()); err != nil {
 		log.Fatalf("Failed to start monstera client: %v", err)
 	}

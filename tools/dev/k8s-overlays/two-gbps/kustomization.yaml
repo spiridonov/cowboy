@@ -1,0 +1,39 @@
+# The dev cluster for 2 GB/s of the realistic load with the segment store: 12 nodes and the object store of the realistic overlay, with the requests of what the
+# nodes and the gateways use now (about 16 cores for each GB/s on a laptop, nodes and gateways together, and 100 on the first design that the requests of five-gbps were
+# sized for). In tools/dev/k8s:
+#
+#   ./nodes.sh 12                         and in config.yaml INGESTER_SHARDS "32", STAGING_SHARDS "8", INDEXER_SHARDS "4", IDSERVICE_SHARDS "16", FLUSH_MAX_AGE "3m", LOCAL_RETAIN "1m"
+#   OVERLAY=../k8s-overlays/two-gbps ./up.sh
+#   LOAD=realistic PARALLELISM=26 K6_CPU=7 VUS=1200 MBPS=77 TOTAL_STREAMS=480000 ./failover.sh      (or ./load.sh)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../realistic
+patches:
+  - target: {kind: StatefulSet, name: cowboy-node}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/cpu
+        value: "6"
+  - target: {kind: Deployment, name: cowboy-gateway}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/cpu
+        value: "2"
+  # the object store takes 2 GB/s of pushes at the front: an S3 gateway buffers the objects it is given, and four of them with 8 GiB were killed for their memory
+  - target: {kind: Deployment, name: cowboy-s3}
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 12
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/limits/memory
+        value: 16Gi
+  - target: {kind: Deployment, name: cowboy-s3-volume}
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 8
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/limits/memory
+        value: 16Gi

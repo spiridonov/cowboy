@@ -9,10 +9,13 @@ import (
 	"sort"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/evrblk/monstera/cluster"
+	mrpc "github.com/evrblk/monstera/rpc"
 	"github.com/stretchr/testify/require"
 
+	"github.com/spiridonov/cowboy/pkg/coreapis"
 	"github.com/spiridonov/cowboy/pkg/corepb"
 	"github.com/spiridonov/cowboy/pkg/ids"
 	"github.com/spiridonov/cowboy/pkg/sharding"
@@ -480,4 +483,79 @@ func TestTheWorkersAndTheCollectorNeedAStagingLayout(t *testing.T) {
 	w.cfg.Staging = nil
 	require.NoError(t, w.PollOnce(ctx))
 	require.NoError(t, w.ReportSlicesOnce(ctx))
+}
+
+// stallingStaging is a StagingService client whose ListPending of one shard waits until the call's context ends or release is closed.
+type stallingStaging struct {
+	coreapis.StagingServiceClientApi
+	shard   string
+	release chan struct{}
+}
+
+func (s *stallingStaging) ListPending(ctx context.Context, req *corepb.ListPendingRequest, shardID string, opts ...mrpc.CallOption) (*corepb.ListPendingResponse, error) {
+	if shardID == s.shard {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.release:
+		}
+	}
+	return s.StagingServiceClientApi.ListPending(ctx, req, shardID, opts...)
+}
+
+// A StagingService shard that does not answer (it is electing a leader, and a call to it waits) holds up its own objects for PollTimeout and
+// not the others': they are adopted by the same poll, which returns when the timeout has ended.
+func TestAStagingShardThatDoesNotAnswerHoldsUpOnlyItsOwnObjects(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	r := newRigWith(t, rigOpts{ingesters: 1, staging: 2}, func(c *IngesterWorkerConfig) { c.PollTimeout = timeout })
+	w := r.workers[0]
+	stall := &stallingStaging{StagingServiceClientApi: r.stg, shard: r.stagingShards[0].ID, release: make(chan struct{})}
+	w.cfg.Staging = stall
+	var onFirst, onSecond []string
+	for i := 0; i < 3; i++ {
+		r.pushOn(0, fiveStreams()[i])
+		onFirst = append(onFirst, r.lastPath)
+	}
+	for i := 0; i < 2; i++ {
+		r.pushOn(1, fiveStreams()[i])
+		onSecond = append(onSecond, r.lastPath)
+	}
+
+	began := time.Now()
+	err := w.PollOnce(context.Background())
+	took := time.Since(began)
+	require.ErrorContains(t, err, r.stagingShards[0].ID, "the error says which shard did not answer")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.GreaterOrEqual(t, took, timeout, "the poll waited for the call's timeout")
+	require.Less(t, took, 5*timeout, "and for no longer than that")
+	var adopted []string
+	for _, s := range r.slicesOf(r.shards[0]) {
+		adopted = append(adopted, s.ObjectPath)
+	}
+	require.ElementsMatch(t, onSecond, adopted, "the objects of the shard that answered are adopted")
+
+	close(stall.release)
+	require.NoError(t, w.PollOnce(context.Background()))
+	adopted = nil
+	for _, s := range r.slicesOf(r.shards[0]) {
+		adopted = append(adopted, s.ObjectPath)
+	}
+	require.ElementsMatch(t, append(onFirst, onSecond...), adopted, "and the others' when it answers")
+}
+
+// The shards are asked at once: two that each take a while are waited for together.
+func TestTheStagingShardsAreAskedAtOnce(t *testing.T) {
+	const wait = 250 * time.Millisecond
+	r := newRigWith(t, rigOpts{ingesters: 1, staging: 2}, nil)
+	w := r.workers[0]
+	w.cfg.Staging = &stagingSpy{StagingServiceClientApi: r.stg, failListPending: func(string, *corepb.ListPendingRequest) error {
+		time.Sleep(wait)
+		return nil
+	}}
+	r.pushOn(0, fiveStreams()[0])
+	r.pushOn(1, fiveStreams()[1])
+	began := time.Now()
+	require.NoError(t, w.PollOnce(context.Background()))
+	require.Less(t, time.Since(began), wait*3/2, "one wait, not two")
+	require.Len(t, r.slicesOf(r.shards[0]), 2)
 }

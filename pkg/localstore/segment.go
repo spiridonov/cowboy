@@ -272,13 +272,18 @@ func (s *Store) unref(sg *segment) {
 // it did. It reads the inputs and writes the output in order, a block of a stream with the blocks of that stream that the others hold;
 // blocks that are no longer in a stream's index (the stream was compacted) are not copied. It is for the caller to call it again while it
 // returns true.
-func (s *Store) Merge() (bool, error) {
+func (s *Store) Merge() (bool, error) { return s.MergeBelow(s.params.MaxLevel) }
+
+// MergeBelow is Merge for the segments of the levels below `below` only: MergeBelow(1) joins segments of level 0 into level 1 and leaves the
+// others, which is what a replica that does not flush does, so that the segments it hands to the leader it becomes are few (one of level 1
+// for each MergeFanIn of level 0, not MergeFanIn of them) and are merged on from there.
+func (s *Store) MergeBelow(below int) (bool, error) {
 	s.mergeMu.Lock()
 	defer s.mergeMu.Unlock()
 
 	s.mu.RLock()
 	var inputs []*segment
-	for level := 0; level < s.params.MaxLevel && inputs == nil; level++ {
+	for level := 0; level < min(below, s.params.MaxLevel) && inputs == nil; level++ {
 		var at []*segment
 		for _, sg := range s.segs {
 			if sg.level == level && !sg.dead.Load() {
@@ -561,16 +566,17 @@ func (s *Store) snapshot(k Key) (d streamData, done func(), ok bool) {
 	}, true
 }
 
-// each calls fn for the records of a stream that overlap the slices from lo to hi, in order. A record that is in a block is read from the
-// disk with the rest of its block.
-func (d streamData) each(lo, hi uint64, fn func(r record) error) error {
+// each calls fn for the records of a stream that overlap the slices from lo to hi, in order, and returns how many blocks it read from the disk.
+// A record that is in a block is read from the disk with the rest of its block.
+func (d streamData) each(lo, hi uint64, fn func(r record) error) (blocks int, err error) {
 	for _, b := range d.blocks {
 		if b.last < lo || b.first > hi {
 			continue
 		}
 		buf := make([]byte, b.n)
+		blocks++
 		if _, err := b.seg.f.ReadAt(buf, b.off); err != nil {
-			return fmt.Errorf("localstore: read %s: %w", b.seg.path, err)
+			return blocks, fmt.Errorf("localstore: read %s: %w", b.seg.path, err)
 		}
 		if err := walk(buf, func(r record) error {
 			if r.seq < lo || r.seq > hi {
@@ -578,7 +584,7 @@ func (d streamData) each(lo, hi uint64, fn func(r record) error) error {
 			}
 			return fn(r)
 		}); err != nil {
-			return err
+			return blocks, err
 		}
 	}
 	for _, list := range [2][]waiting{d.sealing, d.pend} {
@@ -588,17 +594,17 @@ func (d streamData) each(lo, hi uint64, fn func(r record) error) error {
 			}
 			rr, _, err := rcd.Parse(w.rec)
 			if err != nil {
-				return fmt.Errorf("localstore: %w", ErrCorrupt)
+				return blocks, fmt.Errorf("localstore: %w", ErrCorrupt)
 			}
 			if rr.Check() != nil {
-				return ErrCorrupt
+				return blocks, ErrCorrupt
 			}
 			if err := fn(record{seq: w.seq, form: rr.Form, count: rr.Count, plainLen: rr.PlainLen, body: rr.Body, sum: rr.Sum}); err != nil {
-				return err
+				return blocks, err
 			}
 		}
 	}
-	return nil
+	return blocks, nil
 }
 
 var errNoData = errors.New("no data")

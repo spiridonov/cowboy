@@ -232,6 +232,24 @@ kubectl --context dev-us-east-0 -n cowboy create secret generic cowboy-s3-creden
 kubectl --context dev-us-east-0 -n cowboy label secret cowboy-s3-credentials app.kubernetes.io/part-of=cowboy-dev   # so that down.sh and up.sh know it is Cowboy's
 ```
 
+## What a change of leader costs: `failover.sh`
+
+`./failover.sh` is `../compose/failover.sh` in the cluster: Cowboy must be up with the `FLUSH_MAX_AGE` and `LOCAL_RETAIN` of `config.yaml` that it is to be measured
+with, and the script starts the load (`load.sh`, with the environment it is given), samples the metrics of every node pod every 2 s, waits until the replicas hold a full
+window, deletes the pod that leads the most Ingester shards (with no grace, or `MODE=stop` for the 30 s; `MODE=none` is a steady measurement with no kill), watches 5 minutes, waits for every shard to flush what the load left, and prints
+the report that `../compose/failover-report.py` makes, which also says what the processes used in the two minutes before the kill (or in the measured window) for each GB/s the gateways received. The pod it deletes must have Cowboy's label, or it stops. In a shared namespace:
+
+```bash
+LOAD=realistic PARALLELISM=2 MBPS=75 TOTAL_STREAMS=60000 SHARED_NAMESPACE=1 NAMESPACE=loki-dev-002 ./failover.sh
+```
+
+For 2 GB/s of the realistic load, `../k8s-overlays/two-gbps` (on `realistic`: 12 S3 gateways of 16 GiB and 8 volume servers, nodes asking 6 cores, gateways 2) with 24 nodes, `INGESTER_SHARDS` 64, `STAGING_SHARDS` 16,
+`INDEXER_SHARDS` 8, `IDSERVICE_SHARDS` 16, `FLUSH_MAX_AGE` 3m, `LOCAL_RETAIN` 1m, and `PARALLELISM=26 VUS=2000 K6_CPU=7 MBPS=77 TOTAL_STREAMS=480000 SEED_STREAMS=115`: the 26 load pods take 182 cores and 46 GB. The object store
+is the first thing to fail (the S3 gateways are killed for their memory), the nodes' volumes the second (gp3 at 250 MB/s: 24 nodes take 2.2 GB/s and no more, and then a failure sets off a storm of leader changes), so offer 60 to 70% of what
+the steady measurement (`MODE=none`) took if the run is to include a kill. `down.sh` asks before it deletes and needs `-y` when it does not run in a terminal.
+
+Look at `kubectl get events` for `Evicted` afterwards (the report says what it found in `evictions.txt`): an eviction in the middle of the run is a second kill.
+
 ## Things to know
 
 * **Replicas are spread evenly over the nodes.** Each shard has three replicas, and `cmd/cowboy-cluster-config` puts them round and round

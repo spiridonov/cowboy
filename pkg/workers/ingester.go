@@ -83,12 +83,24 @@ type IngesterWorkerConfig struct {
 	// else, so every replica makes the same runs and the same chunks. All replicas of a shard must have the same ChunkTargetBytes,
 	// FlushMaxAge and FlushWindow: with different ones they cut different runs. A flush cycle takes at most FlushBatch runs at a time.
 	ChunkTargetBytes int64
-	FlushMaxAge      time.Duration
-	FlushWindow      time.Duration
-	FlushBatch       int
+	// SealBytes is how many bytes of records may wait in memory before the sync writes them to a segment (0: 32 MiB). A download seals as
+	// it goes, so what a replica holds in memory is about this much, however many slices it has to read to catch up. It is no part of what
+	// a run is: replicas may differ in it.
+	SealBytes int64
+	// FollowerMergeLevels is how many levels of segments a replica merges while it is not the leader: 0, the default, none (only the leader merges); 1 joins
+	// the segments of level 0, so that the leader it becomes is handed one segment of level 1 for each MergeFanIn of level 0, not a segment for each seal of
+	// a window, at the price of a read and a write of every byte on every replica for each level (a third as much again as the volume takes without it,
+	// measured: DESIGN.md 8). The leader merges every level. Not part of what a run is: replicas may differ in it.
+	FollowerMergeLevels int
+	FlushMaxAge         time.Duration
+	FlushWindow         time.Duration
+	FlushBatch          int
 
 	// How often the loops run. Time decides nothing in them: what is flushed, and when a run is closed, comes from the core.
-	SyncInterval   time.Duration
+	SyncInterval time.Duration
+	// PollTimeout bounds each ListPending call of a poll (0: 2 s), and so what a StagingService shard that is electing, or does not answer, holds
+	// the poll up for: the objects of the shards that do answer are adopted without it, and the next poll asks it again.
+	PollTimeout    time.Duration
 	FlushInterval  time.Duration
 	TickInterval   time.Duration
 	GCInterval     time.Duration
@@ -124,6 +136,9 @@ func (c *IngesterWorkerConfig) defaults() {
 	}
 	if c.SyncInterval == 0 {
 		c.SyncInterval = 250 * time.Millisecond
+	}
+	if c.PollTimeout == 0 {
+		c.PollTimeout = 2 * time.Second
 	}
 	if c.FlushInterval == 0 {
 		c.FlushInterval = 5 * time.Second
@@ -244,6 +259,11 @@ type IngesterWorker struct {
 
 	// how many recent reads this replica has answered
 	recentReads atomic.Int64
+
+	// what the metrics show (metrics.go): when the current leader worker started (Unix nanoseconds, 0 if none has) and when each of its loops
+	// did its first work, the objects it adopted, the runs it flushed and the time of the flushes that flushed any
+	leaderStart, firstPoll, firstTick, firstFlush atomic.Int64
+	adopted, runsFlushed, flushNanos              atomic.Int64
 }
 
 // leaderCore is the Ingester API of the shard's own core that the leader's parts use.
@@ -255,6 +275,7 @@ func NewIngesterWorker(cfg IngesterWorkerConfig) *IngesterWorker {
 	w := &IngesterWorker{cfg: cfg, slices: map[uint64]*localSlice{}, labels: map[labelKey]parsedLabels{}, listedPaths: map[string]struct{}{}}
 	w.life, w.lifeCancel = context.WithCancel(context.Background())
 	w.closed = make(chan struct{})
+	track(w)
 	return w
 }
 
@@ -270,7 +291,7 @@ func (w *IngesterWorker) localStore() (*localstore.Store, error) {
 				return
 			}
 		}
-		w.store, w.storeErr = localstore.Open(dir, localstore.Params{MaxAge: w.cfg.FlushMaxAge, Window: w.cfg.FlushWindow, TargetBytes: w.cfg.ChunkTargetBytes})
+		w.store, w.storeErr = localstore.Open(dir, localstore.Params{MaxAge: w.cfg.FlushMaxAge, Window: w.cfg.FlushWindow, TargetBytes: w.cfg.ChunkTargetBytes, SealBytes: w.cfg.SealBytes})
 		w.opened.Store(true)
 	})
 	return w.store, w.storeErr
@@ -323,15 +344,23 @@ func (w *IngesterWorker) RunReplica(ctx context.Context, core coreapis.IngesterC
 // mergeInterval is how often the replica looks for segments of its local store to join.
 const mergeInterval = time.Second
 
+// followerMergeLevels is the number of levels a replica that is not the leader merges.
+func (w *IngesterWorker) followerMergeLevels() int { return max(0, w.cfg.FollowerMergeLevels) }
+
 // maxMergesPerLook bounds the merges one look does, so that a store that has fallen behind catches up without holding the others.
 const maxMergesPerLook = 4
 
 // MergeOnce joins segments of the local store that are due to be (a few at most), which keeps the number of places a stream's records are
-// in low, for the flush, which reads a run from them. Only the leader flushes, so only the leader merges: a follower's records stay in the
-// segments they were sealed in, which a read of them (a recent one) can do with, and a follower that becomes the leader starts merging
-// then. That is two thirds of the merging, which is a read and a write of every byte for each level, that a cell does not do.
+// in low, for the flush, which reads a run from them. Only the leader flushes, so only the leader merges every level; a follower merges the
+// first FollowerMergeLevels (none, by default), so that the leader it may become starts with the segments of the lowest level joined and not
+// with one for each seal of the window (a minute or two of dearer flushing at 20 minutes of window, measured: DESIGN.md 8). Each level that a
+// follower merges is a read and a write of every byte on every replica, not on one.
 func (w *IngesterWorker) MergeOnce(ctx context.Context) error {
-	if !w.Leading() {
+	levels := w.followerMergeLevels()
+	if w.Leading() {
+		levels = int(^uint(0) >> 1) // every level
+	}
+	if levels <= 0 {
 		return nil
 	}
 	st, err := w.localStore()
@@ -339,7 +368,7 @@ func (w *IngesterWorker) MergeOnce(ctx context.Context) error {
 		return err
 	}
 	for i := 0; i < maxMergesPerLook && ctx.Err() == nil; i++ {
-		did, err := st.Merge()
+		did, err := st.MergeBelow(levels)
 		if err != nil {
 			return fmt.Errorf("merge local store: %w", err)
 		}
@@ -382,21 +411,37 @@ func (w *IngesterWorker) reads() coreapis.IngesterClientApi {
 
 // loop runs f every interval until ctx is done, as part of wg.
 func (w *IngesterWorker) loop(ctx context.Context, wg *sync.WaitGroup, every time.Duration, name string, f func(context.Context) error) {
+	w.run(ctx, wg, every, name, false, f)
+}
+
+// loopNow is loop that runs f once at once, and then every interval: the leader's loops start so, so that a new leader does not wait the
+// interval of each (5 s for the flush) before it does anything.
+func (w *IngesterWorker) loopNow(ctx context.Context, wg *sync.WaitGroup, every time.Duration, name string, f func(context.Context) error) {
+	w.run(ctx, wg, every, name, true, f)
+}
+
+func (w *IngesterWorker) run(ctx context.Context, wg *sync.WaitGroup, every time.Duration, name string, now bool, f func(context.Context) error) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		t := time.NewTicker(every)
 		defer t.Stop()
+		tick := func() {
+			// a leader that has just lost its place is told so by its updates before its context is cancelled: that is a stop
+			// signal, not a failure
+			if err := f(ctx); err != nil && ctx.Err() == nil && !errors.Is(err, monstera.ErrWorkerHalted) && !errors.Is(err, monstera.ErrNotLeader) {
+				w.cfg.Logger.Warn("worker loop failed", "shard", w.cfg.Shard.ID, "loop", name, "error", err)
+			}
+		}
+		if now && ctx.Err() == nil {
+			tick()
+		}
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				// a leader that has just lost its place is told so by its updates before its context is cancelled: that is a stop
-				// signal, not a failure
-				if err := f(ctx); err != nil && ctx.Err() == nil && !errors.Is(err, monstera.ErrWorkerHalted) && !errors.Is(err, monstera.ErrNotLeader) {
-					w.cfg.Logger.Warn("worker loop failed", "shard", w.cfg.Shard.ID, "loop", name, "error", err)
-				}
+				tick()
 			}
 		}
 	}()
@@ -423,10 +468,46 @@ func (w *IngesterWorker) RunLeader(ctx context.Context, core coreapis.IngesterCl
 	defer w.leading.Add(-1)
 	w.trustPuts.Store(false) // the leader before this one may have put chunks that it did not get to register
 
+	// what the first work of each loop was, and when: how long a change of leader stops what the leader does (metrics.go)
+	began := time.Now()
+	w.firstPoll.Store(0)
+	w.firstTick.Store(0)
+	w.firstFlush.Store(0)
+	w.leaderStart.Store(began.UnixNano())
+	w.cfg.Logger.Info("leader worker started", "shard", w.cfg.Shard.ID)
+	first := func(at *atomic.Int64, what string) {
+		if at.CompareAndSwap(0, time.Now().UnixNano()) {
+			w.cfg.Logger.Info("leader worker: first "+what+" since it started", "shard", w.cfg.Shard.ID, "after", time.Since(began).Round(time.Millisecond))
+		}
+	}
+
 	var wg sync.WaitGroup
-	w.loop(ctx, &wg, w.cfg.SyncInterval, "poll", w.PollOnce)
-	w.loop(ctx, &wg, w.cfg.TickInterval, "tick", w.TickOnce)
-	w.loop(ctx, &wg, w.cfg.FlushInterval, "flush", func(ctx context.Context) error { _, err := w.FlushOnce(ctx); return err })
+	w.loopNow(ctx, &wg, w.cfg.SyncInterval, "poll", func(ctx context.Context) error {
+		err := w.PollOnce(ctx)
+		if err == nil {
+			first(&w.firstPoll, "poll")
+		}
+		return err
+	})
+	w.loopNow(ctx, &wg, w.cfg.TickInterval, "tick", func(ctx context.Context) error {
+		err := w.TickOnce(ctx)
+		if err == nil {
+			first(&w.firstTick, "tick")
+		}
+		return err
+	})
+	w.loopNow(ctx, &wg, w.cfg.FlushInterval, "flush", func(ctx context.Context) error {
+		cycle := time.Now()
+		n, err := w.FlushOnce(ctx)
+		if n > 0 {
+			w.runsFlushed.Add(int64(n))
+			w.flushNanos.Add(int64(time.Since(cycle)))
+		}
+		if err == nil {
+			first(&w.firstFlush, "flush")
+		}
+		return err
+	})
 	w.loop(ctx, &wg, w.cfg.GCInterval, "gc", w.GCOnce)
 	w.loop(ctx, &wg, w.cfg.ReportInterval, "report", w.ReportSlicesOnce)
 	<-ctx.Done()
@@ -495,6 +576,7 @@ func (w *IngesterWorker) Stop() {
 			if w.opened.Load() && w.store != nil {
 				_ = w.store.Close()
 			}
+			untrack(w)
 			close(w.closed)
 		})
 	}()
@@ -533,7 +615,7 @@ func (w *IngesterWorker) stagingShards() ([]topology.Shard, error) {
 
 // PollOnce adopts the staging objects that have data in this shard's range and that nobody has adopted yet (DESIGN.md D8, D30). It
 // is the shard leader's job (RunLeader). Adoption is a set: it asks every StagingService shard for the unadopted objects of the
-// range, page by page, drops the objects it listed twice (an object can show on two shards around a split) and the ones the core
+// range (all the shards at once, page by page), drops the objects it listed twice (an object can show on two shards around a split) and the ones the core
 // is known to have, and sends the rest to the core in order of (registered_at, path), so that the numbers the core gives do not
 // depend on the order the shards answered in. The core adopts a path once, so two pollers that overlap or a poll that repeats
 // adopt nothing twice, and an object that is not adopted stays listed until the shard's `adopted` mark reaches the StagingService.
@@ -546,15 +628,32 @@ func (w *IngesterWorker) PollOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// every StagingService shard is asked at once, each call bounded by PollTimeout, and the answers are used in the order of the shards, so
+	// that one that is electing a leader (a call that waits for it, seconds) holds up its own objects and not the others'
+	type listing struct {
+		slices []*corepb.StagedSlice
+		err    error
+	}
+	answers := make([]listing, len(shards))
+	var wg sync.WaitGroup
+	for i, sh := range shards {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(ctx, w.cfg.PollTimeout)
+			defer cancel()
+			answers[i].slices, answers[i].err = w.listPending(cctx, sh.ID)
+		}()
+	}
+	wg.Wait()
 	var errs []error
 	seen := map[string]struct{}{}
 	var fresh []*corepb.StagedSlice
-	for _, sh := range shards {
-		listed, err := w.listPending(ctx, sh.ID)
-		if err != nil {
+	for i, sh := range shards {
+		if err := answers[i].err; err != nil {
 			errs = append(errs, fmt.Errorf("staging shard %s: %w", sh.ID, err))
 		}
-		for _, s := range listed {
+		for _, s := range answers[i].slices {
 			if w.pathListed(s.Path) {
 				continue
 			}
@@ -563,9 +662,6 @@ func (w *IngesterWorker) PollOnce(ctx context.Context) error {
 			}
 			seen[s.Path] = struct{}{}
 			fresh = append(fresh, s)
-		}
-		if ctx.Err() != nil {
-			break
 		}
 	}
 	slices.SortFunc(fresh, func(a, b *corepb.StagedSlice) int {
@@ -577,6 +673,7 @@ func (w *IngesterWorker) PollOnce(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("adopt slices: %w", err))
 			break
 		}
+		w.adopted.Add(int64(n))
 		fresh = fresh[n:]
 	}
 	return errors.Join(errs...)
@@ -1012,6 +1109,11 @@ func (w *IngesterWorker) downloadTodo(ctx context.Context, st *localstore.Store)
 		w.mu.Unlock()
 		w.todo = w.todo[1:]
 		<-slots
+		// what waits in memory goes to a segment when it is SealBytes, as the download goes: a replica that has minutes of slices to read (a restart)
+		// must not hold them all until the end
+		if _, err := st.SealDue(); err != nil {
+			return fmt.Errorf("seal local store: %w", err)
+		}
 	}
 	return nil
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/spiridonov/cowboy/pkg/cowboy"
 	"github.com/spiridonov/cowboy/pkg/localstore"
 	"github.com/spiridonov/cowboy/pkg/nodestore"
+	"github.com/spiridonov/cowboy/pkg/workers"
 )
 
 var nodeCmdCfg struct {
@@ -42,6 +43,7 @@ var nodeCmd = &cobra.Command{
 		monstera.RegisterMetrics(prometheus.DefaultRegisterer)
 		coreapis.RegisterMetrics(prometheus.DefaultRegisterer)
 		localstore.RegisterMetrics(prometheus.DefaultRegisterer)
+		workers.RegisterMetrics(prometheus.DefaultRegisterer)
 		metricsSrv := metrics.NewMetricsServer(nodeCmdCfg.prometheusListenAddr)
 		metricsSrv.Start()
 		stopPprof := startPprof(nodeCmdCfg.pprofListenAddr, baseLogger)

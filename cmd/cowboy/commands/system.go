@@ -44,6 +44,7 @@ type systemFlags struct {
 	chunkTargetBytes    int64
 	downloadConcurrency int
 	appendConcurrency   int
+	followerMergeLevels int
 	flushMaxAge         time.Duration
 	localRetain         time.Duration
 	distributorFlushIn  time.Duration
@@ -115,6 +116,7 @@ func addWorkerFlags(cmd *cobra.Command, f *systemFlags) {
 	addFlushMaxAgeFlag(cmd, f)
 	cmd.PersistentFlags().DurationVar(&f.localRetain, "local-retain", time.Minute, "Keep flushed data readable from the ingester this long")
 	cmd.PersistentFlags().IntVar(&f.downloadConcurrency, "download-concurrency", 16, "How many slices of the staging objects a replica fetches at once (the range GET, the decoding, the labels); they are stored in order, so it bounds the memory of the slices that are fetched and wait their turn. A replica downloads at most this many slices per object-store round trip")
+	cmd.PersistentFlags().IntVar(&f.followerMergeLevels, "follower-merge-levels", 0, "How many levels of local-store segments a replica merges while it is not the leader: 0 is none (only the leader merges), 1 joins the segments of level 0, so that the leader it becomes starts with few segments and not one for each seal of the window; each level is a read and a write of every byte on every replica, about a third more volume writes for the first")
 	cmd.PersistentFlags().IntVar(&f.appendConcurrency, "append-concurrency", 0, "How many streams of a slice a replica appends to its local store at once, each to a file of its own (0 = the number of cores, at most 8); the slices are stored one after another, so the order of a stream's records does not change")
 }
 
@@ -205,7 +207,7 @@ func (f *systemFlags) config() (cowboy.Config, error) {
 		TenantLimits:        limits,
 		PartitionStreams:    f.partitionStreams,
 		Distributor:         distributor.Config{FlushBytes: f.distributorFlushBy, FlushInterval: f.distributorFlushIn, ObjectsPerFlush: f.distributorObjects, BucketBits: f.bucketBits, TouchGranularity: f.touchGranularity},
-		Worker:              workers.IngesterWorkerConfig{ChunkTargetBytes: f.chunkTargetBytes, FlushMaxAge: f.flushMaxAge, LocalRetain: f.localRetain, DownloadConcurrency: f.downloadConcurrency, AppendConcurrency: f.appendConcurrency},
+		Worker:              workers.IngesterWorkerConfig{ChunkTargetBytes: f.chunkTargetBytes, FlushMaxAge: f.flushMaxAge, LocalRetain: f.localRetain, DownloadConcurrency: f.downloadConcurrency, AppendConcurrency: f.appendConcurrency, FollowerMergeLevels: f.followerMergeLevels},
 		StagingGC:           workers.StagingGCConfig{Concurrency: f.stagingGCConcurrency, DeleteBatch: f.stagingGCDeleteBatch},
 		IdGC:                workers.IdServiceGCConfig{ActiveAfter: f.activeAfter, EvictAfter: f.evictAfter},
 	}, nil

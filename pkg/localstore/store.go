@@ -43,6 +43,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/spiridonov/cowboy/pkg/chunk"
@@ -121,6 +122,10 @@ type Store struct {
 	// everything the entry knows, however little is left, because the entry's lastSeq is how a slice that is downloaded
 	// again is told from a new one, and its floor is where the stream's next run may start.
 	forgotten uint64
+
+	// what the reads of runs have cost since the store opened (Stats): runs read, blocks of segments read for them (a pread each), and the
+	// time of reading them, not of decoding (Shape)
+	readRuns, readBlocks, readNanos atomic.Int64
 
 	segs      []*segment
 	nextSeg   uint64
@@ -244,6 +249,38 @@ func (s *Store) Close() error {
 	s.segs = nil
 	s.mu.Unlock()
 	return os.RemoveAll(s.root)
+}
+
+// Shape is what the segments of a store are, and what reading from them has cost, for the metrics of its worker. Unlike Stats it does not
+// look at every stream: it is cheap enough to ask at every scrape.
+type Shape struct {
+	// Segments and SegmentBytes are the live segment files and their sizes, by level.
+	Segments     []int
+	SegmentBytes []int64
+	// Waiting is the bytes of the records that are in memory, not in a segment yet.
+	Waiting int64
+	// ReadRuns is how many runs were read (ReadRun), ReadBlocks how many blocks of segments that took (one read each), and ReadSeconds
+	// the time of those reads.
+	ReadRuns, ReadBlocks int64
+	ReadSeconds          float64
+}
+
+// Shape returns the segments the store holds now, and what its reads of runs have cost since it was opened.
+func (s *Store) Shape() Shape {
+	sh := Shape{Segments: make([]int, s.params.MaxLevel+1), SegmentBytes: make([]int64, s.params.MaxLevel+1)}
+	s.mu.RLock()
+	for _, sg := range s.segs {
+		if sg.dead.Load() || sg.level >= len(sh.Segments) {
+			continue
+		}
+		sh.Segments[sg.level]++
+		sh.SegmentBytes[sg.level] += sg.size
+	}
+	sh.Waiting = s.pendBytes
+	s.mu.RUnlock()
+	sh.ReadRuns, sh.ReadBlocks = s.readRuns.Load(), s.readBlocks.Load()
+	sh.ReadSeconds = float64(s.readNanos.Load()) / 1e9
+	return sh
 }
 
 // Dir is the store's directory.
@@ -381,7 +418,7 @@ func (s *Store) Read(k Key, keep func(seq uint64) bool, start, end int64) ([]chu
 		return nil, nil
 	}
 	var out []chunk.Entry
-	err := d.each(0, ^uint64(0), func(r record) error {
+	_, err := d.each(0, ^uint64(0), func(r record) error {
 		if keep != nil && !keep(r.seq) {
 			return nil
 		}
@@ -458,7 +495,8 @@ func (s *Store) ReadRun(r Run) ([]chunk.Entry, error) {
 	// allocations whatever the number of records
 	var recs []record
 	plain, count := 0, 0
-	if err := d.each(r.First, r.Last, func(rec record) error {
+	began := time.Now()
+	blocks, err := d.each(r.First, r.Last, func(rec record) error {
 		if toRecord(rec).Valid() != nil {
 			return ErrCorrupt
 		}
@@ -466,7 +504,11 @@ func (s *Store) ReadRun(r Run) ([]chunk.Entry, error) {
 		plain += int(rec.plainLen)
 		count += int(rec.count)
 		return nil
-	}); err != nil {
+	})
+	s.readRuns.Add(1)
+	s.readBlocks.Add(int64(blocks))
+	s.readNanos.Add(int64(time.Since(began)))
+	if err != nil {
 		return nil, err
 	}
 	buf := make([]byte, plain)

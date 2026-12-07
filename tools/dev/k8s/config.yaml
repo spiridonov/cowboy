@@ -32,6 +32,9 @@ data:
   # how long a stream's run lasts, and how long a node serves flushed lines from its disk before the chunks answer
   FLUSH_MAX_AGE: "10s"
   LOCAL_RETAIN: "10s"
+  # how many levels of local-store segments a replica merges while it is not the leader (0: none, only the leader merges; 1: level 0 into level 1,
+  # which a new leader finds merged, and costs a third more volume writes). A change needs a restart of the nodes.
+  FOLLOWER_MERGE_LEVELS: "0"
 
   # The object store: an S3 bucket, here the SeaweedFS of s3.yaml. For Amazon S3 or another store, take s3.yaml out of kustomization.yaml and
   # set these (S3_ENDPOINT empty is Amazon S3; S3_INSECURE "false" is TLS; S3_REGION the bucket's) and put the keys of the store in the

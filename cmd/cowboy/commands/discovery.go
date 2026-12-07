@@ -6,6 +6,8 @@ import (
 
 	"github.com/evrblk/monstera"
 	"github.com/spf13/cobra"
+
+	"github.com/spiridonov/cowboy/pkg/cowboy"
 )
 
 // monsteraNodesFlags holds the mutually-exclusive node-discovery flags shared by
@@ -59,9 +61,5 @@ func addZoneFlag(cmd *cobra.Command, zone *string) {
 		"the recent reads and the stream ID lookups, go to the replicas in this zone first. Empty means no preference")
 }
 
-// clientConfig is the Monstera client's configuration for a process in the given zone.
-func clientConfig(zone string) monstera.ClientConfig {
-	cfg := monstera.DefaultClientConfig()
-	cfg.Zone = zone
-	return cfg
-}
+// clientConfig is the Monstera client's configuration for a process in the given zone (cowboy.ClientConfig).
+func clientConfig(zone string) monstera.ClientConfig { return cowboy.ClientConfig(zone) }

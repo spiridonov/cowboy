@@ -91,6 +91,7 @@ spec:
                 --partition-streams="$PARTITION_STREAMS" \
                 --flush-max-age="$FLUSH_MAX_AGE" \
                 --local-retain="$LOCAL_RETAIN" \
+                --follower-merge-levels="${FOLLOWER_MERGE_LEVELS:-0}" \
                 --pprof-listen-addr=:6060
           imagePullPolicy: Always
           envFrom:

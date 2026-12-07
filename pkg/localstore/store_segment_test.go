@@ -210,11 +210,13 @@ func TestAReaderKeepsItsSegmentWhileItIsMerged(t *testing.T) {
 	require.True(t, did)
 	require.Len(t, segFiles(t, s), 1, "the file of the old segment is removed from the disk")
 	var got []chunk.Entry
-	require.NoError(t, d.each(0, 100, func(r record) error {
+	blocks, err := d.each(0, 100, func(r record) error {
 		es, err := decodeBody(r)
 		got = append(got, es...)
 		return err
-	}))
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, blocks, "one block of the old segment")
 	require.Equal(t, lines(k, 1, 2), got, "the reader still reads what it had")
 	done()
 	require.Equal(t, append(lines(k, 1, 2), lines(k, 2, 2)...), readAll(t, s, k))
@@ -416,4 +418,70 @@ func TestStructuredMetadataSurvivesSealMergeAndReadRun(t *testing.T) {
 	for _, e := range readAll(t, s, other) {
 		require.Empty(t, e.Meta)
 	}
+}
+
+// Shape says how many segments there are at each level and what the reads of runs have cost: a run that is in many blocks is read with a
+// read for each, and a merge brings them to one.
+func TestShapeCountsSegmentsAndTheBlocksARunWasReadFrom(t *testing.T) {
+	p := Params{MaxAge: 1 << 40, Window: 1 << 40, TargetBytes: 1 << 40, MergeFanIn: 3, MaxLevel: 2}
+	s := openP(t, p)
+	k := Key{"t", 1}
+	for seq := uint64(1); seq <= 3; seq++ {
+		put(t, s, k, seq, 10, 2)
+		_, err := s.Seal()
+		require.NoError(t, err)
+	}
+	sh := s.Shape()
+	require.Equal(t, []int{3, 0, 0}, sh.Segments)
+	require.Positive(t, sh.SegmentBytes[0])
+	require.Zero(t, sh.SegmentBytes[1])
+	require.Zero(t, sh.Waiting)
+
+	_, err := s.ReadRun(Run{Key: k, First: 1, Last: 3})
+	require.NoError(t, err)
+	sh = s.Shape()
+	require.EqualValues(t, 1, sh.ReadRuns)
+	require.EqualValues(t, 3, sh.ReadBlocks, "a block in each of the three segments")
+
+	did, err := s.Merge()
+	require.NoError(t, err)
+	require.True(t, did)
+	_, err = s.ReadRun(Run{Key: k, First: 1, Last: 3})
+	require.NoError(t, err)
+	sh = s.Shape()
+	require.Equal(t, []int{0, 1, 0}, sh.Segments)
+	require.EqualValues(t, 2, sh.ReadRuns)
+	require.EqualValues(t, 4, sh.ReadBlocks, "one block after the merge")
+
+	put(t, s, k, 4, 10, 2)
+	require.Positive(t, s.Shape().Waiting, "a record that waits is counted")
+}
+
+// MergeBelow(1) joins the segments of level 0 and no others: a replica that does not flush hands the leader it becomes few segments, not none
+// merged.
+func TestMergeBelowOneJoinsOnlyTheLowestLevel(t *testing.T) {
+	p := Params{MaxAge: 1 << 40, Window: 1 << 40, TargetBytes: 1 << 40, MergeFanIn: 2, MaxLevel: 2}
+	s := openP(t, p)
+	k := Key{"t", 1}
+	for seq := uint64(1); seq <= 4; seq++ {
+		put(t, s, k, seq, 10, 2)
+		_, err := s.Seal()
+		require.NoError(t, err)
+	}
+	require.Equal(t, []int{4, 0, 0}, s.Shape().Segments)
+	for range 2 {
+		did, err := s.MergeBelow(1)
+		require.NoError(t, err)
+		require.True(t, did)
+	}
+	require.Equal(t, []int{0, 2, 0}, s.Shape().Segments, "two of level 1, from four of level 0")
+	did, err := s.MergeBelow(1)
+	require.NoError(t, err)
+	require.False(t, did, "the two of level 1 are for the leader to join: MergeBelow(1) leaves them")
+	require.Equal(t, []int{0, 2, 0}, s.Shape().Segments)
+	did, err = s.Merge()
+	require.NoError(t, err)
+	require.True(t, did, "and the leader's Merge joins them")
+	require.Equal(t, []int{0, 0, 1}, s.Shape().Segments)
+	require.Equal(t, append(append(append(lines(k, 1, 2), lines(k, 2, 2)...), lines(k, 3, 2)...), lines(k, 4, 2)...), readAll(t, s, k), "whatever the merges, a stream has all its records")
 }
