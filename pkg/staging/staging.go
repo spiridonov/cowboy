@@ -11,7 +11,7 @@
 //	frame   := bucket(u16) payloadLen(u32) payload
 //	payload := nTenants(uv) { len(uv) bytes }*  nStreams(uv) { tenantIdx(uv) id(u64) record }*
 //
-// A record is the lines of one stream, compressed on their own with snappy, by the Distributor (package record), and it is what an Ingester
+// A record is the lines of one stream, compressed on their own with zstd, by the Distributor (package record), and it is what an Ingester
 // replica keeps: the Distributor is the one place the lines are compressed, and the replicas, which are three for every shard, copy the
 // bytes. The frame is not compressed itself. It costs object-store volume, which a staging object has for a few minutes, and a stream that
 // has a line in an object has a record of its own in it (about 20 bytes of header besides the body).

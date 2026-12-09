@@ -22,7 +22,7 @@ import (
 	"github.com/spiridonov/cowboy/pkg/topology"
 )
 
-// The IdService is sharded by tenant partition (DESIGN.md D28): the Distributor sends one request for each partition of the streams its cache
+// The IdService is sharded by tenant partition (DESIGN.md 5.3): the Distributor sends one request for each partition of the streams its cache
 // does not know, and reports the others to the shard that holds the partition of each.
 
 // partitionedLimits give tenant "big" four partitions of 10 streams (each admits 11) and the others one.

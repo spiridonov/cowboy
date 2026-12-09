@@ -794,12 +794,12 @@ func TestCore_RestoreRefusesTheSectionsOfAnEarlierDesign(t *testing.T) {
 	require.Equal(t, dumpReads(t, source), dumpReads(t, c))
 }
 
-func TestCore_SnapshotSectionsAreSlicesCountersReportsAndStreamProgress(t *testing.T) {
+func TestCore_SnapshotSectionsAreSlicesCountersReportsStreamProgressAndStreamShards(t *testing.T) {
 	var names []string
 	for _, s := range newCore(t).snapshotSections() {
 		names = append(names, s.Name)
 	}
-	require.Equal(t, []string{"Slices", "Counters", "Reports", "StreamProgress"}, names, "the existing sections come first, in their order")
+	require.Equal(t, []string{"Slices", "Counters", "Reports", "StreamProgress", "StreamShards"}, names, "the existing sections come first, in their order")
 }
 
 // The numbering is in the snapshot, and not derived from the slices that are there: a slice that

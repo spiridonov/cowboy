@@ -32,7 +32,7 @@ const (
 	// BlockBytes is the raw size at which a chunk closes a block (Loki's default, 256 KiB). The local store measures a run in units of
 	// this size (EncodedSize).
 	BlockBytes = 256 << 10
-	// TargetBytes is the size of a chunk, 2.5 MiB compressed, that a run is cut at by default (DESIGN.md, D35). Loki's own target is
+	// TargetBytes is the size of a chunk, 2.5 MiB compressed, that a run is cut at by default (DESIGN.md, 5.7). Loki's own target is
 	// 1.5 MiB.
 	TargetBytes = 2621440
 
@@ -137,14 +137,31 @@ func (c *Chunk) Ref() *corepb.ChunkRef {
 	return &corepb.ChunkRef{From: c.From, Through: c.Through, Entries: c.Entries, Size: int64(len(c.Data)), Checksum: c.Checksum}
 }
 
-// Key is the object key of a chunk. The tenant is escaped, the stream ID is fixed width, and the time range and the
+// Millis is the time range of a chunk in the milliseconds that Loki's chunk references carry: the start is rounded down and the end up
+// (Loki's util.RoundToMilliseconds), so that a range that overlaps the chunk in nanoseconds overlaps it in milliseconds. The object key of a
+// chunk is made of these, which is what lets Loki's chunk fetcher, which only has the millisecond reference, name the object.
+func Millis(from, through int64) (fromMs, throughMs int64) {
+	fromMs, throughMs = from/1e6, through/1e6
+	if through%1e6 != 0 {
+		throughMs++
+	}
+	return fromMs, throughMs
+}
+
+// Key is the object key of a chunk. The tenant is escaped, the stream ID is fixed width, and the time range (in milliseconds, Millis) and the
 // checksum make the key unique to the content, as in Loki's own chunk keys.
 func Key(tenant string, id ids.StreamID, ref *corepb.ChunkRef) string {
-	return fmt.Sprintf("chunks/%s/%016x/%x:%x:%x", url.PathEscape(tenant), uint64(id), uint64(ref.From), uint64(ref.Through), ref.Checksum)
+	fromMs, throughMs := Millis(ref.From, ref.Through)
+	return KeyOfMillis(tenant, id, fromMs, throughMs, ref.Checksum)
+}
+
+// KeyOfMillis is Key for a chunk reference in milliseconds, as Loki's chunk fetcher has it.
+func KeyOfMillis(tenant string, id ids.StreamID, fromMs, throughMs int64, checksum uint32) string {
+	return fmt.Sprintf("chunks/%s/%016x/%x:%x:%x", url.PathEscape(tenant), uint64(id), uint64(fromMs), uint64(throughMs), checksum)
 }
 
 // EncodedSize is the size in bytes of the chunk that Build makes of the entries when they fit in one: the entries are sorted and
-// deduplicated as Build does and nothing is cut by size. The local store measures a run by it (DESIGN.md, D35), so the size of a run
+// deduplicated as Build does and nothing is cut by size. The local store measures a run by it (DESIGN.md, 5.7), so the size of a run
 // is the size of its chunk. The same entries always give the same size.
 func EncodedSize(entries []Entry) (int, error) {
 	es := SortDedup(entries)
@@ -232,6 +249,32 @@ func Verify(data []byte, ref *corepb.ChunkRef) error {
 	}
 	if got := crc32.Checksum(data, castagnoli); got != ref.Checksum {
 		return fmt.Errorf("chunk: checksum %08x, the index says %08x", got, ref.Checksum)
+	}
+	return nil
+}
+
+// Mem makes a chunk in memory of entries that are in order and have no duplicates (what a replica's recent read returns), not compressed: Loki's
+// iterators read it as they read a chunk of the bucket, so the lines that the Ingesters hold go through the same pipeline code, and give the
+// same labels, as the ones that come from objects.
+func Mem(entries []Entry) (*chunkenc.MemChunk, error) {
+	mc := chunkenc.NewMemChunk(chunkenc.ChunkFormatV4, compression.None, chunkenc.UnorderedWithStructuredMetadataHeadBlockFmt, blockSize, 0)
+	var l logEntries
+	for _, e := range entries {
+		le, err := l.of(e)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := mc.Append(le); err != nil {
+			return nil, fmt.Errorf("chunk: append: %w", err)
+		}
+	}
+	return mc, nil
+}
+
+// VerifyChecksum checks the bytes of a chunk object against the checksum alone, which is all that Loki's chunk reference has.
+func VerifyChecksum(data []byte, checksum uint32) error {
+	if got := crc32.Checksum(data, castagnoli); got != checksum {
+		return fmt.Errorf("chunk: checksum %08x, the reference says %08x", got, checksum)
 	}
 	return nil
 }

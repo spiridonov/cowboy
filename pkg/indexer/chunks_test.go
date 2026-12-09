@@ -871,3 +871,37 @@ func TestChunkKey(t *testing.T) {
 func summaryOf(id uint64, labels string, chunks ...*corepb.ChunkRef) string {
 	return summarize([]*corepb.SelectedStream{{Id: id, Labels: labels, Chunks: chunks}})[0]
 }
+
+// Loki's query frontend shards a query by a range of stream IDs; the Indexer answers with the streams of the range only, and pages as it does
+// without one.
+func TestCore_SelectChunksInARangeOfStreamIDs(t *testing.T) {
+	core := newIndexerCore(t)
+	unit := unitRef("t", 1)
+	var defs []*corepb.StreamDef
+	var chunks []*corepb.StreamChunks
+	for id := uint64(10); id <= 90; id += 10 {
+		defs = append(defs, streamDef(id, map[string]string{"app": "web"}))
+		chunks = append(chunks, streamChunks(id, chunkRef(100, 150, uint32(id))))
+	}
+	require.EqualValues(t, 9, addStreams(t, core, unit, defs...))
+	addChunksTo(t, core, unit, chunks...)
+
+	inRange := func(minID, maxID uint64, limit int32) []uint64 {
+		var ids []uint64
+		var cursor []byte
+		for {
+			page := selectPage(t, core, &corepb.SelectChunksRequest{Unit: unit, Matchers: []*corepb.Matcher{eq("app", "web")}, StartNs: 0, EndNs: 1000, MinId: minID, MaxId: maxID, Limit: limit, Cursor: cursor})
+			ids = append(ids, idsOf(page.Streams)...)
+			if len(page.NextCursor) == 0 {
+				return ids
+			}
+			cursor = page.NextCursor
+		}
+	}
+	require.Equal(t, []uint64{10, 20, 30, 40, 50, 60, 70, 80, 90}, inRange(0, 0, 0), "no range is every stream")
+	require.Equal(t, []uint64{30, 40, 50}, inRange(30, 50, 0), "both ends are in")
+	require.Equal(t, []uint64{30, 40, 50}, inRange(25, 55, 1), "pages of one chunk each")
+	require.Equal(t, []uint64{90}, inRange(90, math.MaxUint64, 0))
+	require.Equal(t, []uint64{10}, inRange(0, 10, 0), "a range that starts at zero is a range")
+	require.Empty(t, inRange(91, 100, 0))
+}

@@ -1,11 +1,15 @@
 package record
 
 import (
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"math/rand"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/golang/snappy"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,8 +39,13 @@ func roundTrip(t *testing.T, es []Entry) (Record, []byte) {
 
 func TestEntriesRoundTripInEveryForm(t *testing.T) {
 	r, _ := roundTrip(t, logLines(1000, 200))
-	require.Equal(t, FormSnappy, r.Form, "lines of a log are stored compressed")
+	require.Equal(t, FormZstd, r.Form, "lines of a log are stored compressed")
 	require.Less(t, len(r.Body)*2, int(r.PlainLen))
+
+	// a frame of less than 256 bytes has no room for its length: the record's own is what is checked
+	r, _ = roundTrip(t, []Entry{{Ts: 1, Line: strings.Repeat("a", 200)}})
+	require.Equal(t, FormZstd, r.Form)
+	require.Less(t, r.PlainLen, uint64(256))
 
 	noise := make([]Entry, 20)
 	rng := rand.New(rand.NewSource(1))
@@ -62,9 +71,10 @@ func TestEntriesRoundTripInEveryForm(t *testing.T) {
 	roundTrip(t, []Entry{{Ts: -5, Line: ""}, {Ts: 7, Line: "x"}})
 }
 
-func TestCostIsWhatTheBodyTakes(t *testing.T) {
+func TestCostIsWhatTheBodyTakesInAChunk(t *testing.T) {
 	r, _ := roundTrip(t, logLines(1000, 200))
-	require.EqualValues(t, len(r.Body), r.Cost())
+	require.EqualValues(t, len(r.Body)+len(r.Body)/2, r.Cost(), "zstd's body is worth half as much again in a snappy chunk")
+	require.Less(t, r.Cost(), int64(r.PlainLen))
 	rng := rand.New(rand.NewSource(2))
 	b := make([]byte, 500)
 	rng.Read(b)
@@ -129,6 +139,9 @@ func TestTheLinesOfARecordShareOneAllocation(t *testing.T) {
 	defer Put(enc)
 	b, _, _ := enc.Append(nil, es)
 	r, _, _ := Parse(b)
+	for range 2 * runtime.GOMAXPROCS(0) { // the decoder's state for each processor makes its buffers on its first use
+		_, _ = r.Entries()
+	}
 	allocs := testing.AllocsPerRun(20, func() {
 		if _, err := r.Entries(); err != nil {
 			t.Fatal(err)
@@ -136,4 +149,58 @@ func TestTheLinesOfARecordShareOneAllocation(t *testing.T) {
 	})
 	require.Less(t, allocs, 6.0, "the entries, the plain bytes, and a few more, not one for each of 500 lines")
 	require.False(t, strings.Contains("", "x"))
+}
+
+// plainOf is the plain bytes of entries that carry no metadata.
+func plainOf(es []Entry) []byte {
+	var plain []byte
+	prev := int64(0)
+	for _, e := range es {
+		plain = binary.AppendVarint(plain, e.Ts-prev)
+		prev = e.Ts
+		plain = binary.AppendUvarint(plain, uint64(len(e.Line)))
+		plain = append(plain, e.Line...)
+	}
+	return plain
+}
+
+// A record that an earlier version compressed with snappy is still read, and costs what its body takes.
+func TestARecordCompressedWithSnappyIsStillRead(t *testing.T) {
+	es := logLines(1000, 200)
+	plain := plainOf(es)
+	body := snappy.Encode(nil, plain)
+	b := []byte{FormSnappy}
+	b = binary.AppendUvarint(b, uint64(len(es)))
+	b = binary.AppendUvarint(b, uint64(len(plain)))
+	b = binary.AppendUvarint(b, uint64(len(body)))
+	b = binary.BigEndian.AppendUint32(b, crc32.Checksum(body, castagnoli))
+	b = append(b, body...)
+	r, n, err := Parse(b)
+	require.NoError(t, err)
+	require.Equal(t, len(b), n)
+	require.NoError(t, r.Check())
+	got, err := r.Entries()
+	require.NoError(t, err)
+	require.Equal(t, es, got)
+	require.EqualValues(t, len(body), r.Cost())
+	require.True(t, r.Compressed())
+}
+
+// A zstd body that is not the frame of the plain bytes the record says is corrupt, and decoding it allocates nothing it did not need to.
+func TestAZstdBodyMustDecodeToWhatTheRecordSays(t *testing.T) {
+	r, _ := roundTrip(t, logLines(1000, 200))
+	for _, d := range []int{-1, 1} {
+		bad := r
+		bad.PlainLen = uint64(int(r.PlainLen) + d)
+		_, err := bad.Entries()
+		require.ErrorIs(t, err, ErrCorrupt)
+	}
+	bad := r
+	bad.Body = append([]byte{}, r.Body...)
+	bad.Body[0] ^= 0xff
+	_, err := bad.Entries()
+	require.ErrorIs(t, err, ErrCorrupt)
+	bad.Body = r.Body[:len(r.Body)/2]
+	_, err = bad.Entries()
+	require.ErrorIs(t, err, ErrCorrupt)
 }

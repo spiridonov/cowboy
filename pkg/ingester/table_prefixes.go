@@ -44,3 +44,6 @@ var (
 	// (index). FinalizeThrough walks it to delete the rows the finalized prefix has reached.
 	tablePrefixStreamProgressByThrough = []byte{0x0f}
 )
+
+// tablePrefixStreamShards holds the shard counts of the streams that are split (primary, a snapshot section).
+var tablePrefixStreamShards = []byte{0x10}

@@ -39,3 +39,8 @@ func monitored(route string, next http.HandlerFunc) http.HandlerFunc {
 		requestDuration.WithLabelValues(route).Observe(time.Since(start).Seconds())
 	}
 }
+
+// monitoredHandler is monitored for a handler that routes by itself: it counts the requests of a route by status and times them.
+func monitoredHandler(route string, next http.Handler) http.Handler {
+	return http.HandlerFunc(monitored(route, next.ServeHTTP))
+}

@@ -14,7 +14,7 @@ import (
 	"github.com/spiridonov/cowboy/pkg/staging"
 )
 
-// A StagingService shard that cannot be reached only delays the objects it lists (DESIGN.md D30). What the core has adopted already
+// A StagingService shard that cannot be reached only delays the objects it lists (DESIGN.md 5.4). What the core has adopted already
 // goes on being downloaded, flushed, finalized and reported while the poll fails, the sync says so with an error every time, and once
 // the shard is back the rest is adopted and nothing is lost.
 func TestAStagingShardThatStaysDownDoesNotStopTheSyncOfTheOthers(t *testing.T) {

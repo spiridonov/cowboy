@@ -105,6 +105,10 @@ message SelectChunksRequest {
   int32 limit = 5;
   // Empty for the first page, else the next_cursor of the previous one.
   bytes cursor = 6;
+  // Only the streams whose ID is from min_id to max_id, both included, which is how Loki's query frontend shards a query (a shard is a range of
+  // the 64-bit fingerprints of streams). Both zero means every stream.
+  uint64 min_id = 7;
+  uint64 max_id = 8;
 }
 
 message SelectedStream {

@@ -17,6 +17,7 @@ import (
 	"github.com/spiridonov/cowboy/pkg/coreapis"
 	"github.com/spiridonov/cowboy/pkg/cowboy"
 	"github.com/spiridonov/cowboy/pkg/localstore"
+	"github.com/spiridonov/cowboy/pkg/nodehealth"
 	"github.com/spiridonov/cowboy/pkg/nodestore"
 	"github.com/spiridonov/cowboy/pkg/workers"
 )
@@ -30,6 +31,7 @@ var nodeCmdCfg struct {
 	system                systemFlags
 	log                   logFlags
 	coreLog               nodeCoreLogFlags
+	raft                  raftFlags
 }
 
 var nodeCmd = &cobra.Command{
@@ -44,6 +46,9 @@ var nodeCmd = &cobra.Command{
 		coreapis.RegisterMetrics(prometheus.DefaultRegisterer)
 		localstore.RegisterMetrics(prometheus.DefaultRegisterer)
 		workers.RegisterMetrics(prometheus.DefaultRegisterer)
+		// what the host says when the process stalls: the pressure and memory events of its cgroup, the devices of the data and Raft-log
+		// directories, the network, and a canary that counts the times the whole process did not run (DESIGN.md 11.3)
+		nodehealth.Register(context.Background(), prometheus.DefaultRegisterer, nodeCmdCfg.system.dataDir, filepath.Join(nodeCmdCfg.system.dataDir, "raft"))
 		metricsSrv := metrics.NewMetricsServer(nodeCmdCfg.prometheusListenAddr)
 		metricsSrv.Start()
 		stopPprof := startPprof(nodeCmdCfg.pprofListenAddr, baseLogger)
@@ -74,6 +79,11 @@ var nodeCmd = &cobra.Command{
 		monsteraNodeConfig := monstera.DefaultMonsteraNodeConfig
 		monsteraNodeConfig.CoreLogPolicy = coreLogPolicy
 		monsteraNodeConfig.CoreLogDestination = coreLogDestination
+		if err := nodeCmdCfg.raft.apply(&monsteraNodeConfig); err != nil {
+			baseLogger.Error(err.Error())
+			os.Exit(1)
+		}
+		baseLogger.Info("Raft", "store", nodeCmdCfg.raft.store, "commit_timeout", monsteraNodeConfig.RaftCommitTimeout, "heartbeat_timeout", monsteraNodeConfig.RaftHeartbeatTimeout, "election_timeout", monsteraNodeConfig.RaftElectionTimeout, "leader_lease_timeout", monsteraNodeConfig.RaftLeaderLeaseTimeout)
 
 		monsteraNode, err := monstera.NewNode(nodeCmdCfg.system.dataDir, applicationDescriptors, monsteraNodeConfig, transport)
 		if err != nil {
@@ -85,7 +95,7 @@ var nodeCmd = &cobra.Command{
 
 		// The Ingester cores of this node each have a worker next to them, which downloads the shard's slices into a local
 		// store of its own and answers recent reads from it, and, on the replica that leads the shard, a shard worker that polls,
-		// flushes and reports (M2). The workers call the four applications, so the node is also a client of the cluster, in the
+		// flushes and reports (DESIGN.md 9.2). The workers call the four applications, so the node is also a client of the cluster, in the
 		// zone of the node (--zone).
 		discovery, err := buildNodeDiscovery(nodeCmdCfg.nodes)
 		if err != nil {
@@ -163,4 +173,5 @@ func init() {
 	addWorkerFlags(nodeCmd, &nodeCmdCfg.system)
 	addLogFlags(nodeCmd, &nodeCmdCfg.log)
 	addNodeCoreLogFlags(nodeCmd, &nodeCmdCfg.coreLog)
+	addRaftFlags(nodeCmd, &nodeCmdCfg.raft)
 }

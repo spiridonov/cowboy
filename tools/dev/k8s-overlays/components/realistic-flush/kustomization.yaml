@@ -1,0 +1,36 @@
+# WHAT THE ONE RUN AT 1 h (2026-12-08, DESIGN.md 11.2) SHOWED: nodes with 12 GiB were OOM-killed (the memory of a node grew 0.07 GiB a minute and
+# a flush wave added 5 GiB in a minute on a few of them), and a node that restarts at this age rebuilds an hour of its data at the speed of its volume
+# (gp3 at 250 MB/s: half an hour), during which its shards stall. So this also gives the nodes 24 GiB (requests 10 GiB) and a GOMEMLIMIT of 18 GiB,
+# which nodes did not have (the gateways do): the live heap was 3 GB and the heap's headroom (the GC lets it grow to twice that) was most of the
+# 8 GiB of anonymous memory. They held on 150 nodes (five-gbps-wide-loki-bucket: no node was OOM-killed in 1 h 55 min, the mean resident memory 3.6 GiB at the highest and 8.9 GiB the busiest sample); they were not tried on 78 nodes with 425 GB of data each. The volume's speed is not here: it needs NVMe
+# (README.md, "Local NVMe") or a class of gp3 with more than 250 MB/s, which the cluster does not have.
+#
+# What a flush age of 1 h or 2 h (the design's default, DESIGN.md 5.7 and 11.4) asks of the nodes: the volumes hold the segments of all that time.
+# At 5 GB/s the 78 nodes write 9.2 GB/s of segments: 33 TB in 1 h (425 GB a node), 66 TB in 2 h (850 GB a node), and the 200 Gi of
+# five-gbps-density (16.8 TB, 30 minutes) are far too little. This gives each node 600 Gi of data volume, for a flush age of 1 h (47 Ti of gp3:
+# about $5 an hour); for 2 h make it 1000 Gi. A component, so that it adds to any of the five-gbps overlays: list it under `components:` there
+# (five-gbps-realistic and five-gbps-realistic-loki-bucket do). The settings that go with it are not here, they are in tools/dev/k8s/config.yaml
+# (README.md, "A flush age of 1 h or 2 h"): FLUSH_MAX_AGE "1h".
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target: {kind: StatefulSet, name: cowboy-node}
+    patch: |-
+      - op: test
+        path: /spec/volumeClaimTemplates/0/metadata/name
+        value: data
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 600Gi
+  - target: {kind: StatefulSet, name: cowboy-node}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/limits/memory
+        value: 24Gi
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/memory
+        value: 10Gi
+      - op: add
+        path: /spec/template/spec/containers/0/env
+        value:
+          - {name: GOMEMLIMIT, value: 18GiB}

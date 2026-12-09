@@ -806,7 +806,7 @@ func TestTwoWorkersWithTheSameParametersAndTheSameStateWriteByteIdenticalChunks(
 	require.Greater(t, len(written), 3)
 
 	for key, data := range written {
-		// chunks/<tenant>/<stream ID>/<first line>:<last line>:<checksum of the bytes>
+		// chunks/<tenant>/<stream ID>/<first line>:<last line>:<checksum of the bytes>, the times in milliseconds (chunk.Millis)
 		parts := strings.Split(strings.Split(key, "/")[3], ":")
 		require.Len(t, parts, 3, key)
 		from, err := strconv.ParseUint(parts[0], 16, 64)
@@ -818,7 +818,8 @@ func TestTwoWorkersWithTheSameParametersAndTheSameStateWriteByteIdenticalChunks(
 		require.EqualValues(t, crc32.Checksum(data, crc32.MakeTable(crc32.Castagnoli)), sum, "the key carries the checksum of the content: %s", key)
 		es, err := chunk.Read(ctx, data, 0, 1<<62)
 		require.NoError(t, err)
-		require.EqualValues(t, es[0].Ts, from, key)
-		require.EqualValues(t, es[len(es)-1].Ts, through, key)
+		wantFrom, wantThrough := chunk.Millis(es[0].Ts, es[len(es)-1].Ts)
+		require.EqualValues(t, wantFrom, from, key)
+		require.EqualValues(t, wantThrough, through, key)
 	}
 }

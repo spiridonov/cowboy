@@ -70,6 +70,16 @@ elif [ "$made" != "$used" ]; then
   exit 1
 fi
 
+# An object store that is a bucket that holds other things (S3_SERVICE_ACCOUNT in the settings: k8s-overlays/five-gbps-loki-bucket) is
+# checked before anything is started: the service account's role can write under the prefix, and on a start from nothing the prefix is
+# empty (a run over the objects of another would mix them). A cluster that is there already is only checked for the first.
+if [ -n "$(setting S3_SERVICE_ACCOUNT)" ]; then
+  fresh=--expect-empty
+  [ -z "$(kubectl -n "$ns" get statefulset cowboy-node --ignore-not-found -o name)" ] || fresh=
+  S3_BUCKET=$(setting S3_BUCKET) S3_PREFIX=$(setting S3_PREFIX) S3_ENDPOINT=$(setting S3_ENDPOINT) S3_REGION=$(setting S3_REGION) \
+    S3_INSECURE=$(setting S3_INSECURE) S3_SERVICE_ACCOUNT=$(setting S3_SERVICE_ACCOUNT) ./objstore.sh check ${fresh:+"$fresh"}
+fi
+
 # A Job's pod template cannot be changed, and the bootstrap job is done once it has run and does the same again on a cluster that is
 # already provisioned (bootstrapping is idempotent, and the config is the one in the ConfigMap), so it is made again: it is Cowboy's, or
 # refuse_foreign has stopped the script.

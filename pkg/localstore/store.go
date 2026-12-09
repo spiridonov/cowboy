@@ -15,8 +15,8 @@
 //     holds records of two windows, so a chunk never spans two Indexer units;
 //   - a record adopted at end or later is not in the run: it closes the run before it, and starts the next one (with its own a0);
 //   - a run is closed as soon as it is as big as a chunk should be, TargetBytes compressed, after the record that gets it there. A record
-//     counts for the bytes its lines make in a chunk, which is worked out from the record alone (cost in record.go: what the zstd of the
-//     record takes, in the proportion that a chunk's snappy takes), so it depends on the lines of the run and on nothing else: a run of lines
+//     counts for the bytes its lines make in a chunk, which is worked out from the record alone (Record.Cost: what the body of the record
+//     takes, which is about what a chunk's snappy takes of the same lines), so it depends on the lines of the run and on nothing else: a run of lines
 //     that compress well is longer than one of lines that do not, and both make a chunk of about the same size;
 //   - the open run of a stream is closed when the clock of the core is at or past its end and the replica holds every slice that
 //     was adopted before that end (CloseExpired), so that no record of the run can be missing.
@@ -73,6 +73,13 @@ type Params struct {
 	// records, see the package comment). A run that is closed this way makes one chunk of about this size.
 	TargetBytes int64
 
+	// RateBucket, if it is above zero, makes the store measure the rate of every stream (DESIGN.md 5.9): the bytes of lines that the slices adopted
+	// in each stretch of this length brought to it. It remembers the buckets of a stream that are at least RateFloor bytes, the last RateKeep of
+	// them, so a stream that is not fast costs nothing but the one bucket it is filling. Nothing else depends on it: it decides no run.
+	RateBucket time.Duration
+	RateFloor  int64
+	RateKeep   int
+
 	// SealInterval is how long records wait in memory before they are written to a segment, and SealBytes how many bytes may wait (SealDue seals
 	// when either is reached): 5 s and 32 MiB by default.
 	SealInterval time.Duration
@@ -106,6 +113,9 @@ type Run struct {
 type Store struct {
 	root   string
 	params Params
+
+	// hot is what the rate measure remembers of the streams that are fast (rate.go), under mu.
+	hot map[Key]*hotStream
 
 	// sealMu keeps one Seal at a time, mergeMu one Merge.
 	sealMu, mergeMu sync.Mutex
@@ -165,6 +175,10 @@ type fileInfo struct {
 	// when the clock is retain past freeAt, the clock at which freeThrough last moved. droppedThrough: removed already.
 	freeThrough, droppedThrough uint64
 	freeAt                      int64
+
+	// rateBucket is the bucket (the time of adoption divided by Params.RateBucket) that rateBytes counts the lines of, for the stream that is
+	// filling it. A bucket that has ended with at least Params.RateFloor bytes is remembered in Store.hot.
+	rateBucket, rateBytes int64
 
 	// The records: in blocks of segments, oldest first; then the ones that Seal is writing; then the ones that wait.
 	blocks  []blockRef
@@ -327,7 +341,7 @@ func (s *Store) Append(k Key, seq uint64, adoptedAt int64, es []chunk.Entry) err
 	rec, plain, cost := encodeRecord(es)
 	appended.WithLabelValues("plain").Add(float64(plainSize(len(es), plain)))
 	appended.WithLabelValues("stored").Add(float64(8 + len(rec)))
-	s.join(k, waiting{seq, rec}, adoptedAt, cost)
+	s.join(k, waiting{seq, rec}, adoptedAt, cost, int64(plain))
 	return nil
 }
 
@@ -350,12 +364,12 @@ func (s *Store) AppendRecord(k Key, seq uint64, adoptedAt int64, rec []byte) err
 	}
 	appended.WithLabelValues("plain").Add(float64(plainSize(int(r.Count), int(r.PlainLen))))
 	appended.WithLabelValues("stored").Add(float64(8 + len(rec)))
-	s.join(k, waiting{seq, rec}, adoptedAt, r.Cost())
+	s.join(k, waiting{seq, rec}, adoptedAt, r.Cost(), int64(r.PlainLen))
 	return nil
 }
 
 // join puts a record in the stream's index and in its runs: cost is what it counts for in the size of a run.
-func (s *Store) join(k Key, w waiting, adoptedAt, cost int64) {
+func (s *Store) join(k Key, w waiting, adoptedAt, cost, plain int64) {
 	seq := w.seq
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -369,6 +383,7 @@ func (s *Store) join(k Key, w waiting, adoptedAt, cost int64) {
 	s.pendBytes += w.size()
 	s.markDirty(k, fi)
 	fi.lastSeq = seq
+	s.rate(k, fi, adoptedAt, plain)
 	if seq <= fi.floor {
 		return
 	}
@@ -518,7 +533,7 @@ func (s *Store) ReadRun(r Run) ([]chunk.Entry, error) {
 		if es, err = toRecord(rec).AppendEntries(es, buf); err != nil {
 			return nil, ErrCorrupt
 		}
-		if rec.form&^formMeta == formSnappy {
+		if toRecord(rec).Compressed() {
 			buf = buf[rec.plainLen:]
 		}
 	}

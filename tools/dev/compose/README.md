@@ -99,7 +99,7 @@ as latency and `dropped_iterations`, not as a lower rate). By default it only pu
 `push: 400 bad push body: ...`), and with 107 when it is not ready at the start. To read the result:
 
 * `http_req_duration{scenario:write}` is the ack latency of a push. It is spread over 0 to 250 ms by design: a push waits for the
-  Distributor's buffer, which is cut every `--distributor-flush-interval` (D33).
+  Distributor's buffer, which is cut every `--distributor-flush-interval` (DESIGN.md 5.1).
 * `loki_client_lines` and `loki_client_uncompressed_bytes` are what was pushed. The gateway's `cowboy_push_lines_total`
   (`localhost:2120/metrics`) must equal the sum over the runs.
 * `loki_*_processed_*` are zero: they come from the `stats` of a Loki query response, which the gateway does not send.
@@ -144,8 +144,9 @@ Set these in the environment (or an `.env` file next to `compose.yaml`):
 
 | Variable | Default | |
 |----------|---------|---|
-| `FLUSH_MAX_AGE` | `10s` | How long a stream's run lasts. Short, so that a flush shows within seconds; the design is hours (D32). Must be the same on the nodes and the gateway, which it is. |
+| `FLUSH_MAX_AGE` | `10s` | How long a stream's run lasts. Short, so that a flush shows within seconds; the design is hours (DESIGN.md 5.7). Must be the same on the nodes and the gateway, which it is. |
 | `LOCAL_RETAIN` | `10s` | How long a node answers for flushed lines from its disk before the chunks do. |
+| `STREAM_SHARD_RATE`, `STREAM_SHARD_BUCKET` | `0`, `1m` | Split a stream that is faster than this many bytes of lines a second for each shard into shards (streams of the Indexer with one more label, `__stream_shard__`), so that Loki's query frontend reads it in parallel (DESIGN.md 5.9). 0 is never. The rate is measured in buckets of this length, the average of the last five. A test: `STREAM_SHARD_RATE=200000 STREAM_SHARD_BUCKET=10s`, and push one stream at a few MB/s. |
 | `INGESTER_SHARDS`, `STAGING_SHARDS`, `INDEXER_SHARDS`, `IDSERVICE_SHARDS` | `4`, `2`, `2`, `2` | Shard counts (powers of two). They go into the cluster config, which is made once per volume: `docker compose down -v` first. |
 | `MAX_STREAMS_PER_TENANT` | `0` | The active-stream limit of a tenant that has none of its own (0 is unlimited). |
 | `TENANT_STREAM_LIMITS` | empty | Limits of tenants of their own, `tenant=limit` pairs separated by commas. A tenant with a limit above `PARTITION_STREAMS` has several IdService partitions, spread over the IdService shards (DESIGN.md 5.3): `TENANT_STREAM_LIMITS=load=40000 PARTITION_STREAMS=10000` makes the tenant of the load test four partitions. |
@@ -156,7 +157,7 @@ Metrics (Prometheus): gateway `localhost:2120`, nodes `localhost:2121` to `2123`
 The Go profiler is on too, `--pprof-listen-addr=:6060` in each container: gateway `localhost:6060`, nodes `localhost:6061` to `6063`. What a
 process spends its CPU on: `go tool pprof -top http://localhost:6061/debug/pprof/profile?seconds=30` (or `-http=:8080` for a graph), and
 the goroutines with `curl localhost:6061/debug/pprof/goroutine?debug=1`. To see the CPU a node keeps using after a load is over (DESIGN.md
-R26), run `IN_NETWORK=1 VUS=800 RATE=1600 INSTANCES=64 DURATION=5m ./load.sh`, wait, and profile the node that leads the Ingester shards
+DESIGN.md 11.3), run `IN_NETWORK=1 VUS=800 RATE=1600 INSTANCES=64 DURATION=5m ./load.sh`, wait, and profile the node that leads the Ingester shards
 (`docker stats` shows which one stays busy): on a laptop it went from 13% of a core when fresh to a flat 47%.
 
 ## Start over
@@ -169,7 +170,7 @@ docker compose down -v      # removes the containers and every volume: the confi
 
 A node can be restarted (`docker compose restart node-2`) or killed (`docker kill cowboy-node-2-1`, then `docker compose start node-2`;
 this was tried with load on too). Raft replays the node's log into cores that already hold most of it, and Monstera skips the entries each core recorded as
-applied (DESIGN.md M8): `monstera_raft_replayed_updates_skipped_total` of the node's replicas counts them. Here a restarted node was
+applied (DESIGN.md 9.8): `monstera_raft_replayed_updates_skipped_total` of the node's replicas counts them. Here a restarted node was
 ready again after about half a minute, and in a run of 200 pushes a second with a node killed, no push failed (a few hundred were late,
 the shards it led electing new leaders). Do it to one node at a time: with two of the three down, every shard is without a quorum.
 
@@ -190,6 +191,55 @@ FOLLOWER_MERGE_LEVELS=1 ./failover.sh           # followers merge level 0, so th
 
 The cluster is the three nodes of the machine, and the machine's memory is small (7.7 GB): a longer window or a faster load stops k6 (exit 137), and then the report
 measures the machine. The cluster in Kubernetes has the same script, `../k8s/failover.sh`.
+
+## Query load test: `queryload`
+
+The load test above only pushes (`READ_RATE` is 0). `../loadgen/cmd/queryload` is the tool for the read path: Go, standard library only, so it
+builds in a second (k6 and xk6-loki cannot say whether an answer is right). It runs in the compose network, from any image:
+
+```bash
+cd ../loadgen && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o ../compose/bin/queryload ./cmd/queryload   # the architecture of Docker's VM
+cd ../compose
+ql() { docker run --rm --network cowboy_default -v "$PWD/bin:/b:ro" alpine /b/queryload "$@"; }
+ql matrix                                    # which queries and endpoints of Loki's API the gateway answers (status only)
+ql seed -start $S -streams 240 -lines 2880 -waves 12 -wave-gap 25s -step 30s   # a data set that is a function of its flags, 12 waves of lines
+ql verify -start $S -streams 240 -lines 2880 -step 30s                         # 20 queries, each compared with the answer computed from the flags
+ql seam                                      # pushes live, probes windows of the last minutes while lines move from the Ingesters to chunks
+ql lag                                       # how long a line takes to show up in a query after its push was acknowledged
+ql diff -url http://gateway:3100 -b http://loki-ref:3100 -tenant ref -start $S -streams 240 -lines 2000 -step 3s   # 134 queries, the same ask of a real Loki
+ql load -start $S -streams 240 -lines 2880 -step 30s -end $E -c 16 -d 20s      # the mix, or -mix "app 5m,app 24h", closed (-c) or open (-rate)
+```
+
+The reference for `diff` is a real Loki of a release (3.5.0, older than the checkout the gateway imports), started by `./loki-ref.sh` as `loki-ref` in the
+compose network with Loki's own local configuration and the limits of a test (no label or metadata of its own added to a stream, no rate limits, the series limit of the
+gateway). Seed it with the same `seed` and `-c 1`, so that the lines of a stream arrive in order, which Loki wants, with lines less than 3 hours old, or its queriers do not
+ask its ingesters for them.
+
+Where a line is depends on the flush age, and a restart of the cluster with another one (`FLUSH_MAX_AGE=10s LOCAL_RETAIN=10s docker compose up -d`) keeps
+the data. With 10 s, each wave of `seed` (`-wave-gap` 25 s) is one chunk of each stream and nothing stays in the Ingesters; with `1h` everything seeded
+stays there; seeding the last wave of a tenant under `1h` makes its streams part chunks and part Ingester. Read the metrics of a container from inside
+(`docker exec cowboy-gateway-1 wget -qO- http://127.0.0.1:2112/metrics`): Docker Desktop's forward of ports 2120 to 2123 can serve an older process's.
+
+The gateway answers queries with Loki's own frontend, querier and store (`../../../DESIGN.md`, 5.8); `query.yaml` is its configuration, in Loki's sections
+(what it does not set is Loki's default: split by 1 hour, shards of 600 MB). `diff` is what says that it is Loki: it asks the same queries of the gateway and of a
+real Loki (`grafana/loki:3.5.0` in the same network, with `discover_service_name` and `discover_log_levels` off, which add a label and a metadata to every
+stream) that holds the same lines, and compares the answers: streams by their lines, series by their points to one part in a million.
+
+What it found on 2026-12-09, on the 14-core VM with the gateway in `zone-a`, the object store a directory, 240 streams for 24 h (12 chunks each) unless it says more:
+
+| question | answer |
+|---|---|
+| What does the gateway answer? | Of 56 probes (log queries with every pipeline stage, metric queries, instant queries, the other endpoints) Loki 3.5.0 answers 50 and the gateway 48: all of LogQL v1 (`json`, `logfmt`, `pattern`, `regexp`, `line_format`, `label_format`, `drop`, `keep`, `unwrap`, `rate`, `sum by`, `topk`, `quantile_over_time`, the binary operators, `offset`, `ip()`, `or` filters), `query`, `query_range`, labels, label values, series, index stats and shards, detected fields and labels. Not built: `/index/volume`, tail, `format_query`, the build information |
+| Are the answers the same as Loki's? | `diff` asks 134 queries (28 log queries, each both ways, and 39 metric queries, each as a range and as an instant query) of the gateway and of Loki over the same lines: all 134 are the same but the one that has a tie in a `topk` or a `bottomk` (two instances with the same sum, and which of them comes first is not defined). The same when the lines are only in the Ingesters, only in chunks, and when the gateway cuts every query into 8 parts of 15 minutes and 212 shards (`tsdb_max_bytes_per_shard: 1MB`). The 20 queries of `verify` are right in the three states of a line, with the lines in the Ingesters, in chunks and in both |
+| Where is the seam between recent and stored lines? | There is none to fall in: the store asks both for the whole range (DESIGN.md 2.3). `seam` (120 streams a line a second, flush age 2 min, retain 1 min, 9 min), run against the first querier of the prototype, asked 2,660 times for windows of 3 s, 20 s and up to 9 min, ending 10 s to 6 min 40 s ago, which are all unflushed, on the flush, retained and flushed both, and only flushed: 2.75 million lines had to be there, none was missing, none twice, none that was not pushed. The end-to-end tests of `pkg/cowboy` (a flush under a running query, three nodes) pass on the new path |
+| How soon is a line readable? | `lag`: 213 ms at the least, 520 ms at the median, 744 ms at the most, after the push was acknowledged (sync every 250 ms) |
+| How fast, one query at a time? | p50, from chunks: a stream for 5 minutes 1 ms; an app (30 streams) for 5 minutes 3 ms, for 1 hour with a limit of 100 3 ms, for 6 hours 3 ms, for 24 hours 3 ms; every stream for 5 minutes (2,400 lines) 20 ms; every stream for 24 hours with a limit of 100 17 ms. The first querier of the prototype took 46 ms for the app for 24 hours and 509 ms for every stream for 24 hours: it read and sorted every chunk of the range before it limited, and Loki's batch iterators stop when they have the limit. What Loki's engine and frontend add to a small query is about 2 ms |
+| How many a second? | The mix of 11 kinds from chunks: 1,107 queries/s with 16 in flight (the first querier: 620), 980 with 64 (p99 179 ms), the gateway at 6.4 to 6.8 of the VM's 14 cores and 1.0 GiB (its `GOMEMLIMIT`), the nodes at 2 to 66% of a core |
+| And with 20,000 streams of one chunk each? | An app is 2,500 streams and 2,500 chunks: 41 ms alone (87), a regex over four apps with a filter 108 ms (69), every stream for 5 minutes with a limit of 5000 229 ms (821, the 20,000 chunks overlap in time, so the batches open them all); 40 queries/s with 8 in flight (70). The node that leads the Indexer shard of the tenant is at 124% of a core for it: Loki's frontend asks the statistics of a query first, which the Indexer answers by the same lookup of each matched stream as a query makes (a seek for the chunks and a get of the labels), so a query looks every stream up twice |
+| And with the lines in the Ingesters? | Measured on the first querier, and the node's part is the same: 280 queries/s with 16 in flight take 7 cores of node-1 (the gateway's zone) and nothing of node-2 and node-3: 93% of it in `QueryRecent`, 62% of it zstd-decoding every record of every matching stream. At 20,000 streams in the Ingesters a query for one stream takes 2 ms alone and 5.8 core-ms of the node: the matchers are evaluated against every stream the replica holds. What changed is that the gateway now makes a chunk in memory of each stream's lines and runs Loki's pipeline over it |
+
+The numbers are those of a laptop with a directory for a bucket: a chunk GET on S3 is 20 to 50 ms, and Loki's batch iterators open `max_chunk_batch_size` (50) chunks
+at a time, so a query that reads 2,500 chunks cannot take less than 2,500 / 50 x 25 ms = 1.3 s there (arithmetic, not a measurement). DESIGN.md 11.5 has what they mean.
 
 ## What it is not
 

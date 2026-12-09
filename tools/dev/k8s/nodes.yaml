@@ -3,7 +3,7 @@
 # node is in zone-a, -b or -c by the number of its pod modulo three (logical zones, not those of the cloud). The pods find each other by the names of the headless service,
 # which exist before the pods are ready: the bootstrap job reaches nodes that are not provisioned yet.
 #
-# A node can be restarted, one at a time: it replays the Raft log and skips what its cores already hold (DESIGN.md M8). There are no
+# A node can be restarted, one at a time: it replays the Raft log and skips what its cores already hold (DESIGN.md 9.8). There are no
 # liveness probes: a restart of a node that is only busy costs it half a minute. To start over, `./down.sh` and `./up.sh`.
 apiVersion: v1
 kind: Service
@@ -92,6 +92,11 @@ spec:
                 --flush-max-age="$FLUSH_MAX_AGE" \
                 --local-retain="$LOCAL_RETAIN" \
                 --follower-merge-levels="${FOLLOWER_MERGE_LEVELS:-0}" \
+                --raft-store="${RAFT_STORE:-badger-per-node}" \
+                --raft-commit-timeout="${RAFT_COMMIT_TIMEOUT:-0}" \
+                --raft-heartbeat-timeout="${RAFT_HEARTBEAT_TIMEOUT:-0}" \
+                --raft-election-timeout="${RAFT_ELECTION_TIMEOUT:-0}" \
+                --raft-leader-lease-timeout="${RAFT_LEADER_LEASE_TIMEOUT:-0}" \
                 --pprof-listen-addr=:6060
           imagePullPolicy: Always
           envFrom:

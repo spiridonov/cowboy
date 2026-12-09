@@ -290,7 +290,8 @@ func TestNegativeAndOutOfOrderTimestamps(t *testing.T) {
 func TestDecodeRejectsCorruption(t *testing.T) {
 	o := buildObject(t, 10, randomStreams(50, 4), nil)
 	body := o.Data[o.Groups[0].Offset:]
-	for _, cut := range []int{1, 5, 9, 11, len(body) / 2, len(body) - 1} {
+	// (a cut at the end of a frame is a range of whole frames, which is not an error; the middle of the body can be one, so it is moved by a byte)
+	for _, cut := range []int{1, 5, 9, 11, len(body)/2 + 1, len(body) - 1} {
 		_, err := Decode(body[:cut])
 		require.Error(t, err, "truncated at %d", cut)
 	}

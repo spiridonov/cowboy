@@ -138,11 +138,22 @@ func TestBuildNothingAndReadGarbage(t *testing.T) {
 }
 
 func TestKeyShape(t *testing.T) {
-	ref := (&Chunk{From: 255, Through: 4096, Checksum: 0xabc}).Ref()
+	ref := (&Chunk{From: 255e6, Through: 4096e6, Checksum: 0xabc}).Ref()
 	require.Equal(t, "chunks/acme/000000000000002a/ff:1000:abc", Key("acme", 42, ref))
 	require.Equal(t, "chunks/a%2Fb/000000000000002a/ff:1000:abc", Key("a/b", 42, ref), "a tenant name cannot add path segments")
-	neg := (&Chunk{From: -1, Through: 5, Checksum: 1}).Ref()
-	require.Contains(t, Key("t", 1, neg), "ffffffffffffffff:5:1")
+}
+
+// The key is made of milliseconds, the start rounded down and the end up, as Loki's chunk references are, so that Loki's fetcher, which has
+// only the reference, names the object the flush wrote.
+func TestKeyIsMadeOfTheMillisecondsOfLokisReference(t *testing.T) {
+	ref := (&Chunk{From: 1_700_000_000_123_456_789, Through: 1_700_000_000_999_000_001, Checksum: 7}).Ref()
+	fromMs, throughMs := Millis(ref.From, ref.Through)
+	require.EqualValues(t, 1_700_000_000_123, fromMs, "down")
+	require.EqualValues(t, 1_700_000_001_000, throughMs, "up")
+	require.Equal(t, KeyOfMillis("t", 9, fromMs, throughMs, 7), Key("t", 9, ref))
+	exact := (&Chunk{From: 5e6, Through: 6e6, Checksum: 7}).Ref()
+	_, throughMs = Millis(exact.From, exact.Through)
+	require.EqualValues(t, 6, throughMs, "a time on a millisecond is not moved")
 }
 
 // noisy is n lines of about size bytes that compress to roughly a third.

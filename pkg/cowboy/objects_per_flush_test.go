@@ -11,7 +11,7 @@ import (
 	"github.com/spiridonov/cowboy/pkg/corepb"
 )
 
-// A Distributor that cuts each buffer into several objects by key range (DESIGN.md D34) writes objects that cover a part of the key
+// A Distributor that cuts each buffer into several objects by key range (DESIGN.md 5.1) writes objects that cover a part of the key
 // space. The StagingService needs nothing new for them: an object's needed keys are its non-empty buckets, a shard lists the objects
 // that have keys in its range, and an object completes when the flushed marks cover the keys it has. What these tests check is that,
 // with the whole system around it: every line is queryable once, a shard reads only the objects that overlap its range, so with at most

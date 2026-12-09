@@ -619,7 +619,7 @@ func (c *ctx) indexer(fl *Flow) {
 func (c *ctx) idservice(fl *Flow) {
 	in, w, f := c.in, c.w, c.f
 	id := &fl.Ids
-	// The IdService is sharded by tenant partition (DESIGN.md 5.3, D28) and the model takes the partitions to spread evenly: the rows
+	// The IdService is sharded by tenant partition (DESIGN.md 5.3) and the model takes the partitions to spread evenly: the rows
 	// of the cell are computed first, and what the IdFlow holds is what one shard sees of them (the cell has c.Id shards).
 	newStreams := c.newStreamsPerSec()
 	var touchRows, lookupRows, labelRows float64

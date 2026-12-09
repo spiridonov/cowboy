@@ -36,6 +36,11 @@ func WindowStart(w int64) time.Time { return time.Unix(0, w*int64(WindowSize)).U
 // WindowEnd is the first instant after a window.
 func WindowEnd(w int64) time.Time { return WindowStart(w + 1) }
 
+// StreamShardLabel is the label of a stream that an Ingester has split off a hot stream (DESIGN.md 5.9), as in Loki: the name of the
+// label the derived streams carry, whose value is the number of the shard. Nothing a client sends has it, as far as the limit of active
+// streams is concerned: a stream that does is counted like any other.
+const StreamShardLabel = "__stream_shard__"
+
 // StreamID identifies a stream within a tenant: the 64-bit hash of its canonical
 // label set. The Ingester core may remap it on a hash collision.
 type StreamID uint64

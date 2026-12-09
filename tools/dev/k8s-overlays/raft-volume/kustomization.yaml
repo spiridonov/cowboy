@@ -1,0 +1,33 @@
+# prod-density with the Raft log of each node on a volume of its own. Monstera keeps the log of all the replicas of a node in one Badger store
+# with synced writes, in <data-dir>/raft, and the replicas' segments are written to the same volume without a sync: the kernel writes them
+# out in bursts, the log's fsync waits behind a burst, and a register (a Raft commit of a StagingService shard) takes 0.4 to 0.7 s at 1.5 GB/s
+# where an idle cluster takes 6 to 10 ms (DESIGN.md 11.3). A second volume mounted at /data/raft (the same class, gp3 at 250 MB/s and 4000 IOPS,
+# for a log that is written at 10 to 20 MB/s) takes the log out of the queue of the segments' device. In tools/dev/k8s, as for prod-density:
+#
+#   ./nodes.sh 24, config.yaml as the prod-density overlay says
+#   OVERLAY=../k8s-overlays/raft-volume ./up.sh
+#
+# The claim carries the label of the others (the base kustomization's labels do not reach what an overlay adds), which down.sh finds the
+# volumes by, and it is named raft-cowboy-node-N, which down.sh accepts as a claim of Cowboy's. Snapshots stay on the data volume
+# (/data/snapshots): they are written when a replica takes one, not on every commit.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../prod-density
+patches:
+  - target: {kind: StatefulSet, name: cowboy-node}
+    patch: |-
+      - op: add
+        path: /spec/volumeClaimTemplates/-
+        value:
+          metadata:
+            name: raft
+            labels: {app.kubernetes.io/part-of: cowboy-dev}
+          spec:
+            accessModes: [ReadWriteOnce]
+            storageClassName: faster-dont-retain
+            resources:
+              requests: {storage: 20Gi}
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value: {name: raft, mountPath: /data/raft}

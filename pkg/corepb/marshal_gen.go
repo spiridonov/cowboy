@@ -823,6 +823,32 @@ func (m *SelectedStream) MarshalBinary() (data []byte, err error) {
 	return m.MarshalVT()
 }
 
+// SetStreamShardsRequest
+
+var _ encoding.BinaryMarshaler = (*SetStreamShardsRequest)(nil)
+var _ encoding.BinaryUnmarshaler = (*SetStreamShardsRequest)(nil)
+
+func (m *SetStreamShardsRequest) UnmarshalBinary(data []byte) error {
+	return m.UnmarshalVT(data)
+}
+
+func (m *SetStreamShardsRequest) MarshalBinary() (data []byte, err error) {
+	return m.MarshalVT()
+}
+
+// SetStreamShardsResponse
+
+var _ encoding.BinaryMarshaler = (*SetStreamShardsResponse)(nil)
+var _ encoding.BinaryUnmarshaler = (*SetStreamShardsResponse)(nil)
+
+func (m *SetStreamShardsResponse) UnmarshalBinary(data []byte) error {
+	return m.UnmarshalVT(data)
+}
+
+func (m *SetStreamShardsResponse) MarshalBinary() (data []byte, err error) {
+	return m.MarshalVT()
+}
+
 // Slice
 
 var _ encoding.BinaryMarshaler = (*Slice)(nil)
@@ -976,6 +1002,32 @@ func (m *StreamRegResult) UnmarshalBinary(data []byte) error {
 }
 
 func (m *StreamRegResult) MarshalBinary() (data []byte, err error) {
+	return m.MarshalVT()
+}
+
+// StreamShardCount
+
+var _ encoding.BinaryMarshaler = (*StreamShardCount)(nil)
+var _ encoding.BinaryUnmarshaler = (*StreamShardCount)(nil)
+
+func (m *StreamShardCount) UnmarshalBinary(data []byte) error {
+	return m.UnmarshalVT(data)
+}
+
+func (m *StreamShardCount) MarshalBinary() (data []byte, err error) {
+	return m.MarshalVT()
+}
+
+// StreamShards
+
+var _ encoding.BinaryMarshaler = (*StreamShards)(nil)
+var _ encoding.BinaryUnmarshaler = (*StreamShards)(nil)
+
+func (m *StreamShards) UnmarshalBinary(data []byte) error {
+	return m.UnmarshalVT(data)
+}
+
+func (m *StreamShards) MarshalBinary() (data []byte, err error) {
 	return m.MarshalVT()
 }
 

@@ -25,6 +25,7 @@ import (
 
 	"github.com/spiridonov/cowboy/pkg/distributor"
 	"github.com/spiridonov/cowboy/pkg/ids"
+	"github.com/spiridonov/cowboy/pkg/lokiquery"
 	"github.com/spiridonov/cowboy/pkg/objstore"
 	"github.com/spiridonov/cowboy/pkg/workers"
 )
@@ -64,6 +65,14 @@ func buildWith(t *testing.T, clustered bool, tweak func(*ClusterConfig), tune fu
 	if tune != nil {
 		tune(&cfg)
 	}
+	// Loki's batch iterators fetch the next batch of chunks while the first is read, and the race detector reports a race of theirs
+	// in it (storage/batch.go: fetchLazyChunks writes a LazyChunk that buildMergeIterator reads the From and Through of; both
+	// see the same values). It needs a query that opens more chunks than one batch holds, so the queries of these tests are one batch.
+	if cfg.Query == nil {
+		qc := lokiquery.DefaultConfig()
+		cfg.Query = &qc
+	}
+	cfg.Query.Store.MaxChunkBatchSize = 1 << 20
 	var sys *System
 	var err error
 	if clustered {
@@ -448,8 +457,9 @@ func TestBadRequests(t *testing.T) {
 		code, _ := h.rawQuery("", p)
 		require.Equal(t, 400, code, "%v", p)
 	}
-	code, _ := h.rawQuery("", url.Values{"query": {`{a="b"}`}, "start": {"0"}, "end": {strconv.FormatInt(base, 10)}})
-	require.Equal(t, 500, code, "a range of 39k windows is refused")
+	code, body := h.rawQuery("", url.Values{"query": {`{a="b"}`}, "start": {"0"}, "end": {strconv.FormatInt(base, 10)}})
+	require.Equal(t, 400, code, "a range of 39k windows is refused: Loki's limit of the length of a query (max_query_length), a mistake of the client's")
+	require.Contains(t, string(body), "exceeds the limit")
 }
 
 func TestBackpressure(t *testing.T) {

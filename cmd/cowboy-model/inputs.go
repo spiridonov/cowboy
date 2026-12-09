@@ -24,7 +24,7 @@ type Inputs struct {
 	// the sizes of the reference cell.
 	AvgLineBytes float64
 	// DistinctPerWindow overrides the churn of every tenant class: the distinct streams in a 12 h window divided by the active
-	// streams (D18: 3 to 5). Zero keeps the churn of each class of the reference cell, which is 4.3 over the cell (2.6 to 6.2 by class).
+	// streams (DESIGN.md 8: 3 to 5). Zero keeps the churn of each class of the reference cell, which is 4.3 over the cell (2.6 to 6.2 by class).
 	DistinctPerWindow float64
 	// PeakFactor is the highest 5-minute rate divided by the average (prod: 1.49). It scales the rate-driven rows in the peak column.
 	PeakFactor float64
@@ -46,7 +46,7 @@ type Inputs struct {
 	IngesterNodes  int // Monstera nodes that run Ingester replicas
 	StagingShards  int // a power of two
 	IndexerShards  int
-	// IdServiceShards is a power of two. The IdService is sharded by tenant partition (DESIGN.md 5.3, D28), and the model takes the partitions
+	// IdServiceShards is a power of two. The IdService is sharded by tenant partition (DESIGN.md 5.3), and the model takes the partitions
 	// to spread evenly over the shards: what it reports for the IdService is what one shard sees.
 	IdServiceShards int
 	Replication     int // replicas per shard
@@ -63,13 +63,13 @@ type Inputs struct {
 	// its range, so with at most as many as there are shards the slice GETs do not change. It costs PUTs, registrations and deletes.
 	ObjectsPerFlush int
 	// DistributorFlushInterval is how long a push may wait in the buffer. It is the biggest part of the ack latency, which must not be
-	// more than today's (D33), so it is 250 ms: with a larger one the objects are bigger and fewer, and the ack is slower.
+	// more than today's (DESIGN.md 5.1), so it is 250 ms: with a larger one the objects are bigger and fewer, and the ack is slower.
 	DistributorFlushInterval time.Duration
 	TouchInterval            time.Duration
 	TouchGranularity         time.Duration
 	CacheIdleTTL             time.Duration
 
-	// ChunkTargetBytes is the size of a chunk that a run is cut at, compressed (D35): the local store measures a run by the chunk it
+	// ChunkTargetBytes is the size of a chunk that a run is cut at, compressed (DESIGN.md 5.7): the local store measures a run by the chunk it
 	// would make, so a stream whose lines compress well has a longer run than one whose lines do not.
 	ChunkTargetBytes float64
 	FlushMaxAge      time.Duration
@@ -101,13 +101,13 @@ type Inputs struct {
 	// ---- Options that change the shape of the system
 
 	// LeaderWorkersNative says the leader's parts of the Ingester worker (the poll, the tick, the flush, the reports and the GC) run
-	// on the replica that leads the shard, as a Monstera shard worker (M2): they are done once per shard. False is a deployment in
+	// on the replica that leads the shard, as a Monstera shard worker (DESIGN.md 9.2): they are done once per shard. False is a deployment in
 	// which every replica runs them, and the calls multiply by the replication factor.
 	LeaderWorkersNative bool
 	// IncrementalSliceList says the worker lists only the slices it has not seen (after its highest sequence), and learns from the
 	// finalized prefix which ones are done. False is a worker that lists all the unfinalized slices from the start every sync.
 	IncrementalSliceList bool
-	// DistributorCacheByHash keys the Distributor's stream cache by a 64-bit hash instead of the label string (R15, not built).
+	// DistributorCacheByHash keys the Distributor's stream cache by a 64-bit hash instead of the label string (DESIGN.md 11.1, not built).
 	DistributorCacheByHash bool
 	// NodeCoalescedFetch makes one range GET serve all replicas of a node (DESIGN.md 8, not built).
 	NodeCoalescedFetch bool
@@ -152,7 +152,7 @@ func base(name string, ingest, streams, tenants float64) Inputs {
 
 		ChunkTargetBytes: chunkTargetBytes,
 		FlushMaxAge:      2 * time.Hour,
-		FlushBatch:       5000,
+		FlushBatch:       1000,
 		LocalRetain:      10 * time.Minute,
 		SyncInterval:     100 * time.Millisecond,
 		FlushInterval:    time.Second,
@@ -197,7 +197,7 @@ var profiles = map[string]Inputs{
 		in := base("A: today's largest cell (5 GB/s, 2M streams)", 5e9, 2e6, 16000)
 		in.Distributors, in.IngesterShards, in.IngesterNodes = 25, 64, 24
 		in.StagingShards, in.IndexerShards = 2, 32
-		in.ObjectsPerFlush = 4 // 200 MB/s a Distributor makes 50 MB objects: four of them keep the ack within today's (D34)
+		in.ObjectsPerFlush = 4 // 200 MB/s a Distributor makes 50 MB objects: four of them keep the ack within today's (DESIGN.md 5.1)
 		return in
 	}(),
 	"B": func() Inputs {
@@ -205,7 +205,7 @@ var profiles = map[string]Inputs{
 		in.Distributors, in.IngesterShards, in.IngesterNodes = 50, 128, 48
 		in.StagingShards, in.IndexerShards = 4, 64
 		in.IdServiceShards = 4 // 88,000 touches a second at the peak is 22,000 on a shard (limit 50,000)
-		in.ObjectsPerFlush = 4 // 200 MB/s a Distributor makes 50 MB objects: four of them keep the ack within today's (D34)
+		in.ObjectsPerFlush = 4 // 200 MB/s a Distributor makes 50 MB objects: four of them keep the ack within today's (DESIGN.md 5.1)
 		return in
 	}(),
 	"C": func() Inputs {
@@ -213,7 +213,7 @@ var profiles = map[string]Inputs{
 		in.Distributors, in.IngesterShards, in.IngesterNodes = 50, 128, 48
 		in.StagingShards, in.IndexerShards = 4, 128
 		in.IdServiceShards = 32 // 666,000 touches a second at the peak is 21,000 on a shard; 16 shards would leave 42,000, too close to 50,000 for an uneven spread
-		in.ObjectsPerFlush = 4  // 200 MB/s a Distributor makes 50 MB objects: four of them keep the ack within today's (D34)
+		in.ObjectsPerFlush = 4  // 200 MB/s a Distributor makes 50 MB objects: four of them keep the ack within today's (DESIGN.md 5.1)
 		return in
 	}(),
 }

@@ -7,7 +7,7 @@ import (
 	"github.com/spiridonov/cowboy/pkg/ids"
 )
 
-// The partitions of the IdService (DESIGN.md 5.3, D28). A tenant's streams are divided among P partitions, P a power of two that
+// The partitions of the IdService (DESIGN.md 5.3). A tenant's streams are divided among P partitions, P a power of two that
 // follows from the tenant's active-stream limit; a stream is in the partition given by the low bits of its ID, which is a function of its
 // labels, so every party finds the same partition for a stream. A request to the IdService names one partition and is routed by a hash of
 // (tenant, partition): a point, not a range, so a split of a physical shard never divides a partition. Each partition enforces its share

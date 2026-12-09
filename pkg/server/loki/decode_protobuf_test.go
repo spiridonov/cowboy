@@ -220,7 +220,7 @@ func TestABodyOverTheLimitIsRefused(t *testing.T) {
 	require.Error(t, err)
 }
 
-// A push of the shape the capacity model has for a cell (D33: an object of 44.8 KB decoded per request, about 2 streams, lines of 150 B to 1 KB):
+// A push of the shape the capacity model has for a cell (DESIGN.md 5.1: an object of 44.8 KB decoded per request, about 2 streams, lines of 150 B to 1 KB):
 // the cost of reading it in either format, which is what the gateway spends most of its CPU on. Run it with
 // go test ./pkg/server/loki -bench DecodePush -benchmem
 func BenchmarkDecodePush(b *testing.B) {

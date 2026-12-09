@@ -87,6 +87,9 @@ cores:
       - name: AdvanceStreams
         method_number: 11
         sharded: false
+      - name: SetStreamShards
+        method_number: 13
+        sharded: false
   - name: CowboyIndexer
     read_methods:
       - name: KnownStreams

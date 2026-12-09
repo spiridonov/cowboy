@@ -18,7 +18,7 @@ func appliedIndex(t *testing.T, c *Core) uint64 {
 	return v
 }
 
-// Every update commits the log index of its entry together with its rows (DESIGN.md M8): a restart then skips the entries
+// Every update commits the log index of its entry together with its rows (DESIGN.md 9.8): a restart then skips the entries
 // Raft replays into a core that already holds them. An update that opens its transaction on the raw store, and so records
 // nothing, is what this test finds.
 func TestCore_EveryUpdateRecordsItsLogIndex(t *testing.T) {
@@ -38,6 +38,12 @@ func TestCore_EveryUpdateRecordsItsLogIndex(t *testing.T) {
 		{"AdvanceStreams", func(i uint64) *mrpc.Error {
 			r, err := c.AdvanceStreams(&coreapis.AdvanceStreamsRequest{Now: 11, Index: i, Payload: &corepb.AdvanceStreamsRequest{
 				Streams: []*corepb.StreamThrough{thru("t", 1, 1)}}}, nil)
+			require.NoError(t, err)
+			return r.ApplicationError
+		}},
+		{"SetStreamShards", func(i uint64) *mrpc.Error {
+			r, err := c.SetStreamShards(&coreapis.SetStreamShardsRequest{Now: 11, Index: i, Payload: &corepb.SetStreamShardsRequest{
+				Streams: []*corepb.StreamShardCount{shardCount("t", 1, 2)}}}, nil)
 			require.NoError(t, err)
 			return r.ApplicationError
 		}},

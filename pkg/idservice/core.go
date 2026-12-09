@@ -15,7 +15,7 @@
 // forgotten. Only EvictStreams moves a stream down (it is given both windows); a stream
 // that is seen again is made active again if the tenant has room.
 //
-// The core is one shard of the IdService, which is sharded by tenant partition (DESIGN.md D28). A tenant
+// The core is one shard of the IdService, which is sharded by tenant partition (DESIGN.md 5.3). A tenant
 // has P partitions, P following from its limit (limits.Limits); a stream is in the partition given by the
 // low bits of its ID; and the limit is enforced per partition, on a counter of its own, each partition
 // admitting its share (sharding.PartitionQuota). The shard holds the partitions whose key
@@ -44,13 +44,15 @@ import (
 	"github.com/spiridonov/cowboy/pkg/coreapis"
 	"github.com/spiridonov/cowboy/pkg/corepb"
 	"github.com/spiridonov/cowboy/pkg/ids"
+	"github.com/spiridonov/cowboy/pkg/internal/boundedrestore"
 	"github.com/spiridonov/cowboy/pkg/limits"
 	"github.com/spiridonov/cowboy/pkg/sharding"
 )
 
 // defaultEvictLimit is how many streams each job of EvictStreams (the eviction and the
-// demotion) handles when the request sets no limit.
-const defaultEvictLimit = 1000
+// demotion) handles when the request sets no limit, and the most it handles whatever the request says: an
+// update is one transaction of the store (corepb.MaxEvictLimit).
+const defaultEvictLimit = corepb.MaxEvictLimit
 
 // The reasons of the application errors the core answers with.
 const (
@@ -142,7 +144,7 @@ func NewCore(badgerStore *store.BadgerStore, replicaPrefix []byte, shardLowerBou
 }
 
 // AppliedIndex returns the Raft log index of the last update this core committed, which Monstera reads when
-// the replica starts, to skip the entries that Raft replays into a core that already holds them (DESIGN.md M8).
+// the replica starts, to skip the entries that Raft replays into a core that already holds them (DESIGN.md 9.8).
 // The index is written by the same Badger transaction as the update's rows (honey.AppliedStore), so it is exact.
 func (c *Core) AppliedIndex() (uint64, error) {
 	return c.badgerStore.AppliedIndex()
@@ -175,9 +177,15 @@ func (c *Core) Snapshot() monstera.ApplicationCoreSnapshot {
 // stream and the active-seen index of the active ones; a row says whether its stream is
 // inactive and which partition it is counted in). A stream is kept if its partition's key
 // (sharding.ByPartition) is in the core's bounds, and dropped otherwise.
+//
+// The streams are inserted in transactions that fit the store, however much each of them takes (boundedrestore).
 func (c *Core) Restore(readers ...io.ReadCloser) error {
-	return honey.RestoreSnapshot(c.badgerStore.Store(), c.snapshotSections(),
-		honey.ShardRange{Lower: c.shardLowerBound, Upper: c.shardUpperBound}, readers...)
+	sections, restorer := boundedrestore.Wrap(c.badgerStore.Store(), c.snapshotSections())
+	if err := honey.RestoreSnapshot(c.badgerStore.Store(), sections,
+		honey.ShardRange{Lower: c.shardLowerBound, Upper: c.shardUpperBound}, readers...); err != nil {
+		return err
+	}
+	return restorer.Flush()
 }
 
 // location is where a label set is, or would go, in its chain.
@@ -375,7 +383,8 @@ func (c *Core) ResolveStreams(req *coreapis.ResolveStreamsRequest, log *slog.Log
 		results[i] = result
 
 		// Reject a bad label string now: it would only fail later, at flush.
-		if _, err := ids.ParseCanonical(s.GetLabels()); err != nil {
+		parsed, err := ids.ParseCanonical(s.GetLabels())
+		if err != nil || (p.Derived && !hasLabel(parsed, ids.StreamShardLabel)) {
 			result.Status = corepb.StreamStatus_STREAM_STATUS_INVALID
 			continue
 		}
@@ -390,7 +399,12 @@ func (c *Core) ResolveStreams(req *coreapis.ResolveStreamsRequest, log *slog.Log
 
 		if loc.stream != nil {
 			seen := max(loc.stream.LastSeen, req.Now)
-			if loc.stream.Inactive {
+			if p.Derived {
+				// a shard of a hot stream is not counted, so it is neither refused nor reactivated: it is found, and it is seen
+				if err := c.streams.SetLastSeen(txn, p.Tenant, loc.id, loc.stream, seen); err != nil {
+					return nil, err
+				}
+			} else if loc.stream.Inactive {
 				full, err := c.atLimit(txn, p.Tenant, p.Partition)
 				if err != nil {
 					return nil, err
@@ -410,13 +424,15 @@ func (c *Core) ResolveStreams(req *coreapis.ResolveStreamsRequest, log *slog.Log
 			continue
 		}
 
-		full, err := c.atLimit(txn, p.Tenant, p.Partition)
-		if err != nil {
-			return nil, err
-		}
-		if full {
-			result.Status = corepb.StreamStatus_STREAM_STATUS_LIMIT
-			continue
+		if !p.Derived {
+			full, err := c.atLimit(txn, p.Tenant, p.Partition)
+			if err != nil {
+				return nil, err
+			}
+			if full {
+				result.Status = corepb.StreamStatus_STREAM_STATUS_LIMIT
+				continue
+			}
 		}
 		if !loc.free {
 			result.Status = corepb.StreamStatus_STREAM_STATUS_COLLISION
@@ -428,6 +444,7 @@ func (c *Core) ResolveStreams(req *coreapis.ResolveStreamsRequest, log *slog.Log
 			CreatedAt: req.Now,
 			LastSeen:  req.Now,
 			Partition: p.Partition,
+			Inactive:  p.Derived, // stored, with its ID and labels, but never counted
 		})
 		if err != nil {
 			return nil, err
@@ -539,7 +556,7 @@ func (c *Core) TouchStreams(req *coreapis.TouchStreamsRequest, log *slog.Logger)
 }
 
 // EvictStreams does the two time-driven jobs of the core in one transaction, the eviction
-// first and the demotion second, each for at most limit streams (0 means 1000).
+// first and the demotion second, each for at most limit streams (0 means corepb.MaxEvictLimit, and so does a limit above it).
 //
 // The eviction deletes the stored streams, active or inactive, whose last_seen is older than
 // evict_after_nanos before req.Now (a stream seen exactly evict_after ago stays), the oldest
@@ -563,7 +580,7 @@ func (c *Core) TouchStreams(req *coreapis.TouchStreamsRequest, log *slog.Logger)
 func (c *Core) EvictStreams(req *coreapis.EvictStreamsRequest, log *slog.Logger) (*coreapis.EvictStreamsResponse, error) {
 	p := req.Payload
 	limit := int(p.Limit)
-	if limit <= 0 {
+	if limit <= 0 || limit > corepb.MaxEvictLimit {
 		limit = defaultEvictLimit
 	}
 	evictCutoff := subSaturated(req.Now, p.EvictAfterNanos)
@@ -652,4 +669,14 @@ func subSaturated(a, b int64) int64 {
 		return math.MinInt64
 	}
 	return a - b
+}
+
+// hasLabel reports whether a parsed label set has a label.
+func hasLabel(ls []ids.Label, name string) bool {
+	for _, l := range ls {
+		if l.Name == name {
+			return true
+		}
+	}
+	return false
 }

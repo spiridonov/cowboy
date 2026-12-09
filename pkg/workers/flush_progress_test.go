@@ -23,7 +23,7 @@ import (
 	"github.com/spiridonov/cowboy/pkg/staging"
 )
 
-// The tests of the flush protocol of the worker (DESIGN.md 5.5, D27, D32): the progress of the streams that the core holds is read
+// The tests of the flush protocol of the worker (DESIGN.md 5.5 and 5.7): the progress of the streams that the core holds is read
 // before a stream is first stored and before a batch of runs is flushed, and is recorded after the Indexer knows the chunks and before
 // the runs are counted flushed or their slices finalized.
 
@@ -48,6 +48,23 @@ type coreSpy struct {
 	reply func(req *corepb.GetStreamProgressRequest, resp *corepb.GetStreamProgressResponse)
 	// afterList runs once, after the first ListSlices has returned: time passes between the listing of the slices and what follows it
 	afterList func()
+	// rowsDeleted and purged change what a FinalizeThrough and a RunGC say they did, given the number of the call (from 1): a core that has
+	// more rows or slices than one transaction takes says that it did the most it may
+	rowsDeleted func(call int) int32
+	purged      func(call int) int32
+	gcs         int
+}
+
+func (s *coreSpy) RunGC(ctx context.Context, req *corepb.RunGCRequest, shardID string, opts ...mrpc.CallOption) (*corepb.RunGCResponse, error) {
+	s.mu.Lock()
+	s.gcs++
+	call, purged := s.gcs, s.purged
+	s.mu.Unlock()
+	resp, err := s.IngesterClientApi.RunGC(ctx, req, shardID, opts...)
+	if err == nil && purged != nil {
+		resp.PurgedSlices = purged(call)
+	}
+	return resp, err
 }
 
 func (s *coreSpy) GetStreamProgress(ctx context.Context, req *corepb.GetStreamProgressRequest, shardID string, opts ...mrpc.CallOption) (*corepb.GetStreamProgressResponse, error) {
@@ -86,8 +103,13 @@ func (s *coreSpy) FinalizeThrough(ctx context.Context, req *corepb.FinalizeThrou
 	s.mu.Lock()
 	s.events = append(s.events, "finalize")
 	s.finalizes = append(s.finalizes, req.Seq)
+	call, rows := len(s.finalizes), s.rowsDeleted
 	s.mu.Unlock()
-	return s.IngesterClientApi.FinalizeThrough(ctx, req, shardID, opts...)
+	resp, err := s.IngesterClientApi.FinalizeThrough(ctx, req, shardID, opts...)
+	if err == nil && rows != nil {
+		resp.RowsDeleted = rows(call)
+	}
+	return resp, err
 }
 
 func (s *coreSpy) ListSlices(ctx context.Context, req *corepb.ListSlicesRequest, shardID string, opts ...mrpc.CallOption) (*corepb.ListSlicesResponse, error) {
@@ -205,6 +227,51 @@ func TestProgressIsRecordedAfterTheIndexerKnowsTheChunksAndBeforeTheRunsAreCount
 		want[uint64(streamID(it.labels))] = 1
 	}
 	require.Equal(t, want, got, "each of the five streams, through slice 1, the last slice of its run")
+}
+
+// A call of the core deletes at most MaxRowsDeleted progress rows, and a shard that had fallen behind has more when it catches up: the
+// worker asks again with the same seq while the core says it deleted that many, and stops at the first call that deletes fewer.
+func TestTheRowsOfTheFinalizedPrefixAreDeletedByCallsUntilOneDeletesFewerThanTheMost(t *testing.T) {
+	r := newRig(t, 1, nil)
+	w := r.workers[0]
+	spy := spied(w)
+	r.push(fiveStreams()...)
+	r.syncAll()
+	r.tick(r.span())
+	r.syncAll()
+
+	spy.rowsDeleted = func(call int) int32 {
+		if call <= 3 {
+			return corepb.MaxRowsDeleted
+		}
+		return corepb.MaxRowsDeleted - 1
+	}
+	spy.forget()
+	n, err := w.FlushOnce(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 5, n)
+	require.Equal(t, []uint64{1, 1, 1, 1}, spy.finalizes, "the slice, and then the same seq again for each call that deleted the most, until one deleted fewer")
+	require.Empty(t, r.slicesOf(r.shards[0]), "and the slice is finalized by the first call")
+}
+
+// RunGC purges at most MaxPurged slices a call: GCOnce asks again while the core says that it purged that many.
+func TestGCOnceAsksAgainWhileTheCorePurgedTheMost(t *testing.T) {
+	r := newRig(t, 1, nil)
+	w := r.workers[0]
+	spy := spied(w)
+
+	spy.purged = func(call int) int32 {
+		if call <= 2 {
+			return corepb.MaxPurged
+		}
+		return corepb.MaxPurged - 1
+	}
+	require.NoError(t, w.GCOnce(context.Background()))
+	require.Equal(t, 3, spy.gcs)
+
+	spy.gcs, spy.purged = 0, func(int) int32 { return 0 }
+	require.NoError(t, w.GCOnce(context.Background()))
+	require.Equal(t, 1, spy.gcs, "a call that purged less than the most is the only one")
 }
 
 // When the core does not take the progress, nothing is counted as flushed, nothing is finalized, and the next flush does it again:
@@ -928,8 +995,22 @@ func TestTheProgressOfMoreThanMaxBatchStreamsIsReadAndRecordedInSeveralRequests(
 	require.Equal(t, n-len(flushed), done)
 	left := n - len(flushed)
 	require.Equal(t, []int{corepb.MaxBatch, left - corepb.MaxBatch}, spy.readSizes(), "the progress of the streams of the batch, in two requests")
-	require.Equal(t, []int{corepb.MaxBatch, left - corepb.MaxBatch}, spy.advanceSizes(), "and recorded in two")
-	require.Equal(t, []string{"read", "read", "advance", "advance", "finalize"}, spy.eventNames())
+	// recorded in requests of at most MaxAdvanceStreams, which is what an update of the core takes
+	var wantAdvances []int
+	for rest := left; rest > 0; rest -= min(rest, corepb.MaxAdvanceStreams) {
+		wantAdvances = append(wantAdvances, min(rest, corepb.MaxAdvanceStreams))
+	}
+	require.Equal(t, wantAdvances, spy.advanceSizes(), "and recorded in requests of what an update takes")
+	// the slice is finalized by the first call, which deletes the first MaxRowsDeleted of the rows of the streams, and the same seq again
+	// deletes the next ones until a call deletes fewer
+	wantEvents := []string{"read", "read"}
+	for range wantAdvances {
+		wantEvents = append(wantEvents, "advance")
+	}
+	for range (left + corepb.MaxRowsDeleted) / corepb.MaxRowsDeleted {
+		wantEvents = append(wantEvents, "finalize")
+	}
+	require.Equal(t, wantEvents, spy.eventNames(), "the rows of the streams are deleted MaxRowsDeleted at a time")
 	seen := map[uint64]int{}
 	for _, req := range spy.advances {
 		for _, s := range req.Streams {

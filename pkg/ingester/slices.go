@@ -312,15 +312,15 @@ func (t *slicesTable) ListAfter(txn *store.Txn, afterSeq uint64, limit int) ([]*
 // UnfinalizedThrough returns the slices that are due to be finalized by a worker that has
 // flushed everything up to and including seq: the unfinalized slices with a sequence number
 // up to seq, in ascending order. It walks the unfinalized index from the start, so it reads
-// the slices it returns and stops at the first one above seq. The rows are not changed.
-func (t *slicesTable) UnfinalizedThrough(txn *store.Txn, seq uint64) ([]*corepb.Slice, error) {
+// the slices it returns and stops at the first one above seq, or after limit slices. The rows are not changed.
+func (t *slicesTable) UnfinalizedThrough(txn *store.Txn, seq uint64, limit int) ([]*corepb.Slice, error) {
 	var out []*corepb.Slice
 	err := t.unfinalized.ListInRange(txn, nil, nil, func(item []byte) (bool, error) {
 		itemSeq, err := seqOfItem(item)
 		if err != nil {
 			return false, err
 		}
-		if itemSeq > seq {
+		if itemSeq > seq || len(out) >= limit {
 			return false, nil
 		}
 		slice, err := t.Get(txn, itemSeq)

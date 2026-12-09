@@ -465,8 +465,11 @@ func (x *TickResponse) GetClock() int64 {
 // lines of those slices, has written the lines of every stream in them to chunks, and the Indexer knows the chunks. The core
 // finalizes the slices up to seq, in order, and owes the StagingService a `flushed` mark for each. It cannot tell which replica
 // holds what, so the caller must not name a slice it does not hold. Idempotent and monotone: a repeated or smaller seq finalizes
-// nothing. It also deletes the stream progress rows that the finalized slices have reached: every row whose `through` is at
-// most the finalized prefix, the number before the first slice that is not finalized (or the last number, if all are).
+// nothing. It also deletes the stream progress rows that the finalized slices have reached: the rows whose `through` is at
+// most the finalized prefix, the number before the first slice that is not finalized (or the last number, if all are), the
+// lowest numbers first and at most MaxRowsDeleted of them in a call (an update is one transaction of the store, and a shard that
+// was behind has caught up with far more rows than a transaction takes). The response says how many it deleted; if that is
+// MaxRowsDeleted, a call with the same seq deletes the next ones.
 type FinalizeThroughRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Seq           uint64                 `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`
@@ -514,7 +517,9 @@ func (x *FinalizeThroughRequest) GetSeq() uint64 {
 type FinalizeThroughResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// How many slices were finalized by this call.
-	Finalized     int32 `protobuf:"varint,1,opt,name=finalized,proto3" json:"finalized,omitempty"`
+	Finalized int32 `protobuf:"varint,1,opt,name=finalized,proto3" json:"finalized,omitempty"`
+	// How many stream progress rows were deleted by this call: MaxRowsDeleted at most.
+	RowsDeleted   int32 `protobuf:"varint,2,opt,name=rows_deleted,json=rowsDeleted,proto3" json:"rows_deleted,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -552,6 +557,13 @@ func (*FinalizeThroughResponse) Descriptor() ([]byte, []int) {
 func (x *FinalizeThroughResponse) GetFinalized() int32 {
 	if x != nil {
 		return x.Finalized
+	}
+	return 0
+}
+
+func (x *FinalizeThroughResponse) GetRowsDeleted() int32 {
+	if x != nil {
+		return x.RowsDeleted
 	}
 	return 0
 }
@@ -913,7 +925,10 @@ type QueryRecentRequest struct {
 	// Opaque; empty for the first page.
 	Cursor []byte `protobuf:"bytes,5,opt,name=cursor,proto3" json:"cursor,omitempty"`
 	// The most bytes of lines in a page; zero means the default of 4 MiB.
-	MaxBytes      int32 `protobuf:"varint,6,opt,name=max_bytes,json=maxBytes,proto3" json:"max_bytes,omitempty"`
+	MaxBytes int32 `protobuf:"varint,6,opt,name=max_bytes,json=maxBytes,proto3" json:"max_bytes,omitempty"`
+	// Only the streams whose ID is from min_id to max_id, both included, as in SelectChunksRequest. Both zero means every stream.
+	MinId         uint64 `protobuf:"varint,7,opt,name=min_id,json=minId,proto3" json:"min_id,omitempty"`
+	MaxId         uint64 `protobuf:"varint,8,opt,name=max_id,json=maxId,proto3" json:"max_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -986,6 +1001,20 @@ func (x *QueryRecentRequest) GetCursor() []byte {
 func (x *QueryRecentRequest) GetMaxBytes() int32 {
 	if x != nil {
 		return x.MaxBytes
+	}
+	return 0
+}
+
+func (x *QueryRecentRequest) GetMinId() uint64 {
+	if x != nil {
+		return x.MinId
+	}
+	return 0
+}
+
+func (x *QueryRecentRequest) GetMaxId() uint64 {
+	if x != nil {
+		return x.MaxId
 	}
 	return 0
 }
@@ -1165,7 +1194,8 @@ func (x *QueryRecentResponse) GetNextCursor() []byte {
 	return nil
 }
 
-// RunGC purges the finalized slices older than the retain period.
+// RunGC purges the finalized slices older than the retain period, the oldest first and at most MaxPurged of them in a call (an
+// update is one transaction of the store). The response says how many it purged; if that is MaxPurged, another call purges the next ones.
 type RunGCRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RetainNanos   int64                  `protobuf:"varint,1,opt,name=retain_nanos,json=retainNanos,proto3" json:"retain_nanos,omitempty"`
@@ -1517,7 +1547,11 @@ type GetStreamProgressResponse struct {
 	// of the last slice adopted if all are (0 if none was adopted). Every record of every stream in the slices up to it is flushed,
 	// so it is a place where no run of any stream crosses. A reader that wants where a stream is flushed to takes the larger of its
 	// `through` and this number: a row that the prefix has reached is deleted, and reads as 0, but the prefix covers it.
-	Finalized     uint64 `protobuf:"varint,2,opt,name=finalized,proto3" json:"finalized,omitempty"`
+	Finalized uint64 `protobuf:"varint,2,opt,name=finalized,proto3" json:"finalized,omitempty"`
+	// The shards of each stream of the request, in the same order (DESIGN.md 5.9): how many streams a run that starts at or after the slice
+	// `shards_since` is split into when it is flushed; 0 for a stream that is not split. Read in the same transaction as `through`.
+	Shards        []uint32 `protobuf:"varint,3,rep,packed,name=shards,proto3" json:"shards,omitempty"`
+	ShardsSince   []uint64 `protobuf:"varint,4,rep,packed,name=shards_since,json=shardsSince,proto3" json:"shards_since,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1566,6 +1600,173 @@ func (x *GetStreamProgressResponse) GetFinalized() uint64 {
 	return 0
 }
 
+func (x *GetStreamProgressResponse) GetShards() []uint32 {
+	if x != nil {
+		return x.Shards
+	}
+	return nil
+}
+
+func (x *GetStreamProgressResponse) GetShardsSince() []uint64 {
+	if x != nil {
+		return x.ShardsSince
+	}
+	return nil
+}
+
+// SetStreamShards says how many shards the streams are to be split into (DESIGN.md 5.9). For each entry the core sets the shard count
+// of the stream and the number of the first slice it applies from: the number the next slice adopted will get, so that it is a
+// place that every replica agrees on; a count of 1 or 0 deletes the row, and a count the stream has already changes nothing. A stream that is
+// named twice has its last count. The worker that leads the shard measures the rates of the streams (it has all of their lines) and says.
+type StreamShardCount struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Tenant        string                 `protobuf:"bytes,1,opt,name=tenant,proto3" json:"tenant,omitempty"`
+	Id            uint64                 `protobuf:"varint,2,opt,name=id,proto3" json:"id,omitempty"`
+	Count         uint32                 `protobuf:"varint,3,opt,name=count,proto3" json:"count,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamShardCount) Reset() {
+	*x = StreamShardCount{}
+	mi := &file_pkg_corepb_ingester_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamShardCount) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamShardCount) ProtoMessage() {}
+
+func (x *StreamShardCount) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_corepb_ingester_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamShardCount.ProtoReflect.Descriptor instead.
+func (*StreamShardCount) Descriptor() ([]byte, []int) {
+	return file_pkg_corepb_ingester_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *StreamShardCount) GetTenant() string {
+	if x != nil {
+		return x.Tenant
+	}
+	return ""
+}
+
+func (x *StreamShardCount) GetId() uint64 {
+	if x != nil {
+		return x.Id
+	}
+	return 0
+}
+
+func (x *StreamShardCount) GetCount() uint32 {
+	if x != nil {
+		return x.Count
+	}
+	return 0
+}
+
+type SetStreamShardsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Streams       []*StreamShardCount    `protobuf:"bytes,1,rep,name=streams,proto3" json:"streams,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetStreamShardsRequest) Reset() {
+	*x = SetStreamShardsRequest{}
+	mi := &file_pkg_corepb_ingester_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetStreamShardsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetStreamShardsRequest) ProtoMessage() {}
+
+func (x *SetStreamShardsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_corepb_ingester_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetStreamShardsRequest.ProtoReflect.Descriptor instead.
+func (*SetStreamShardsRequest) Descriptor() ([]byte, []int) {
+	return file_pkg_corepb_ingester_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *SetStreamShardsRequest) GetStreams() []*StreamShardCount {
+	if x != nil {
+		return x.Streams
+	}
+	return nil
+}
+
+type SetStreamShardsResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// How many rows were set, changed or deleted.
+	Changed       int32 `protobuf:"varint,1,opt,name=changed,proto3" json:"changed,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetStreamShardsResponse) Reset() {
+	*x = SetStreamShardsResponse{}
+	mi := &file_pkg_corepb_ingester_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetStreamShardsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetStreamShardsResponse) ProtoMessage() {}
+
+func (x *SetStreamShardsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_corepb_ingester_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetStreamShardsResponse.ProtoReflect.Descriptor instead.
+func (*SetStreamShardsResponse) Descriptor() ([]byte, []int) {
+	return file_pkg_corepb_ingester_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *SetStreamShardsResponse) GetChanged() int32 {
+	if x != nil {
+		return x.Changed
+	}
+	return 0
+}
+
 // Slice is the part of a staging object this shard owns. Its seq is the number the core gave it when it adopted it.
 type Slice struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
@@ -1585,7 +1786,7 @@ type Slice struct {
 
 func (x *Slice) Reset() {
 	*x = Slice{}
-	mi := &file_pkg_corepb_ingester_proto_msgTypes[28]
+	mi := &file_pkg_corepb_ingester_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1597,7 +1798,7 @@ func (x *Slice) String() string {
 func (*Slice) ProtoMessage() {}
 
 func (x *Slice) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_corepb_ingester_proto_msgTypes[28]
+	mi := &file_pkg_corepb_ingester_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1610,7 +1811,7 @@ func (x *Slice) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Slice.ProtoReflect.Descriptor instead.
 func (*Slice) Descriptor() ([]byte, []int) {
-	return file_pkg_corepb_ingester_proto_rawDescGZIP(), []int{28}
+	return file_pkg_corepb_ingester_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *Slice) GetSeq() uint64 {
@@ -1681,7 +1882,7 @@ type Counters struct {
 
 func (x *Counters) Reset() {
 	*x = Counters{}
-	mi := &file_pkg_corepb_ingester_proto_msgTypes[29]
+	mi := &file_pkg_corepb_ingester_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1693,7 +1894,7 @@ func (x *Counters) String() string {
 func (*Counters) ProtoMessage() {}
 
 func (x *Counters) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_corepb_ingester_proto_msgTypes[29]
+	mi := &file_pkg_corepb_ingester_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1706,7 +1907,7 @@ func (x *Counters) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Counters.ProtoReflect.Descriptor instead.
 func (*Counters) Descriptor() ([]byte, []int) {
-	return file_pkg_corepb_ingester_proto_rawDescGZIP(), []int{29}
+	return file_pkg_corepb_ingester_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *Counters) GetClock() int64 {
@@ -1735,7 +1936,7 @@ type StreamProgress struct {
 
 func (x *StreamProgress) Reset() {
 	*x = StreamProgress{}
-	mi := &file_pkg_corepb_ingester_proto_msgTypes[30]
+	mi := &file_pkg_corepb_ingester_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1747,7 +1948,7 @@ func (x *StreamProgress) String() string {
 func (*StreamProgress) ProtoMessage() {}
 
 func (x *StreamProgress) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_corepb_ingester_proto_msgTypes[30]
+	mi := &file_pkg_corepb_ingester_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1760,12 +1961,66 @@ func (x *StreamProgress) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamProgress.ProtoReflect.Descriptor instead.
 func (*StreamProgress) Descriptor() ([]byte, []int) {
-	return file_pkg_corepb_ingester_proto_rawDescGZIP(), []int{30}
+	return file_pkg_corepb_ingester_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *StreamProgress) GetThrough() uint64 {
 	if x != nil {
 		return x.Through
+	}
+	return 0
+}
+
+// StreamShards is the row of a stream that is split: the runs of the stream that start at the slice `since` or after it are cut into
+// `count` shards, each flushed as a stream of its own.
+type StreamShards struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Count         uint32                 `protobuf:"varint,1,opt,name=count,proto3" json:"count,omitempty"` // at least 2
+	Since         uint64                 `protobuf:"varint,2,opt,name=since,proto3" json:"since,omitempty"` // never 0
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamShards) Reset() {
+	*x = StreamShards{}
+	mi := &file_pkg_corepb_ingester_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamShards) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamShards) ProtoMessage() {}
+
+func (x *StreamShards) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_corepb_ingester_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamShards.ProtoReflect.Descriptor instead.
+func (*StreamShards) Descriptor() ([]byte, []int) {
+	return file_pkg_corepb_ingester_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *StreamShards) GetCount() uint32 {
+	if x != nil {
+		return x.Count
+	}
+	return 0
+}
+
+func (x *StreamShards) GetSince() uint64 {
+	if x != nil {
+		return x.Since
 	}
 	return 0
 }
@@ -1800,9 +2055,10 @@ const file_pkg_corepb_ingester_proto_rawDesc = "" +
 	"\fTickResponse\x12\x14\n" +
 	"\x05clock\x18\x01 \x01(\x03R\x05clock\"*\n" +
 	"\x16FinalizeThroughRequest\x12\x10\n" +
-	"\x03seq\x18\x01 \x01(\x04R\x03seq\"7\n" +
+	"\x03seq\x18\x01 \x01(\x04R\x03seq\"Z\n" +
 	"\x17FinalizeThroughResponse\x12\x1c\n" +
-	"\tfinalized\x18\x01 \x01(\x05R\tfinalized\"\x14\n" +
+	"\tfinalized\x18\x01 \x01(\x05R\tfinalized\x12!\n" +
+	"\frows_deleted\x18\x02 \x01(\x05R\vrowsDeleted\"\x14\n" +
 	"\x12GetProgressRequest\"6\n" +
 	"\x13GetProgressResponse\x12\x19\n" +
 	"\blast_seq\x18\x02 \x01(\x04R\alastSeqJ\x04\b\x01\x10\x02\"\x98\x01\n" +
@@ -1819,14 +2075,16 @@ const file_pkg_corepb_ingester_proto_rawDesc = "" +
 	"\areports\x18\x01 \x03(\v2$.com.spiridonov.cowboy.corepb.ReportR\areports\"%\n" +
 	"\x11AckReportsRequest\x12\x10\n" +
 	"\x03ids\x18\x01 \x03(\x04R\x03ids\"\x14\n" +
-	"\x12AckReportsResponse\"\xd6\x01\n" +
+	"\x12AckReportsResponse\"\x84\x02\n" +
 	"\x12QueryRecentRequest\x12\x16\n" +
 	"\x06tenant\x18\x01 \x01(\tR\x06tenant\x12A\n" +
 	"\bmatchers\x18\x02 \x03(\v2%.com.spiridonov.cowboy.corepb.MatcherR\bmatchers\x12\x19\n" +
 	"\bstart_ns\x18\x03 \x01(\x03R\astartNs\x12\x15\n" +
 	"\x06end_ns\x18\x04 \x01(\x03R\x05endNs\x12\x16\n" +
 	"\x06cursor\x18\x05 \x01(\fR\x06cursor\x12\x1b\n" +
-	"\tmax_bytes\x18\x06 \x01(\x05R\bmaxBytes\"E\n" +
+	"\tmax_bytes\x18\x06 \x01(\x05R\bmaxBytes\x12\x15\n" +
+	"\x06min_id\x18\a \x01(\x04R\x05minId\x12\x15\n" +
+	"\x06max_id\x18\b \x01(\x04R\x05maxId\"E\n" +
 	"\vRecentEntry\x12\x0e\n" +
 	"\x02ts\x18\x01 \x01(\x03R\x02ts\x12\x12\n" +
 	"\x04line\x18\x02 \x01(\tR\x04line\x12\x12\n" +
@@ -1855,10 +2113,20 @@ const file_pkg_corepb_ingester_proto_rawDesc = "" +
 	"\x16AdvanceStreamsResponse\x12\x1a\n" +
 	"\badvanced\x18\x01 \x01(\x05R\badvanced\"`\n" +
 	"\x18GetStreamProgressRequest\x12D\n" +
-	"\astreams\x18\x01 \x03(\v2*.com.spiridonov.cowboy.corepb.TenantStreamR\astreams\"S\n" +
+	"\astreams\x18\x01 \x03(\v2*.com.spiridonov.cowboy.corepb.TenantStreamR\astreams\"\x8e\x01\n" +
 	"\x19GetStreamProgressResponse\x12\x18\n" +
 	"\athrough\x18\x01 \x03(\x04R\athrough\x12\x1c\n" +
-	"\tfinalized\x18\x02 \x01(\x04R\tfinalized\"\xda\x01\n" +
+	"\tfinalized\x18\x02 \x01(\x04R\tfinalized\x12\x16\n" +
+	"\x06shards\x18\x03 \x03(\rR\x06shards\x12!\n" +
+	"\fshards_since\x18\x04 \x03(\x04R\vshardsSince\"P\n" +
+	"\x10StreamShardCount\x12\x16\n" +
+	"\x06tenant\x18\x01 \x01(\tR\x06tenant\x12\x0e\n" +
+	"\x02id\x18\x02 \x01(\x04R\x02id\x12\x14\n" +
+	"\x05count\x18\x03 \x01(\rR\x05count\"b\n" +
+	"\x16SetStreamShardsRequest\x12H\n" +
+	"\astreams\x18\x01 \x03(\v2..com.spiridonov.cowboy.corepb.StreamShardCountR\astreams\"3\n" +
+	"\x17SetStreamShardsResponse\x12\x18\n" +
+	"\achanged\x18\x01 \x01(\x05R\achanged\"\xda\x01\n" +
 	"\x05Slice\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x1f\n" +
 	"\vobject_path\x18\x02 \x01(\tR\n" +
@@ -1874,7 +2142,10 @@ const file_pkg_corepb_ingester_proto_rawDesc = "" +
 	"\x05clock\x18\x02 \x01(\x03R\x05clock\x12\x19\n" +
 	"\bnext_seq\x18\x03 \x01(\x04R\anextSeqJ\x04\b\x01\x10\x02\"*\n" +
 	"\x0eStreamProgress\x12\x18\n" +
-	"\athrough\x18\x01 \x01(\x04R\athrough*[\n" +
+	"\athrough\x18\x01 \x01(\x04R\athrough\":\n" +
+	"\fStreamShards\x12\x14\n" +
+	"\x05count\x18\x01 \x01(\rR\x05count\x12\x14\n" +
+	"\x05since\x18\x02 \x01(\x04R\x05since*[\n" +
 	"\n" +
 	"ReportKind\x12\x1b\n" +
 	"\x17REPORT_KIND_UNSPECIFIED\x10\x00\x12\x17\n" +
@@ -1894,7 +2165,7 @@ func file_pkg_corepb_ingester_proto_rawDescGZIP() []byte {
 }
 
 var file_pkg_corepb_ingester_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_pkg_corepb_ingester_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
+var file_pkg_corepb_ingester_proto_msgTypes = make([]protoimpl.MessageInfo, 35)
 var file_pkg_corepb_ingester_proto_goTypes = []any{
 	(ReportKind)(0),                   // 0: com.spiridonov.cowboy.corepb.ReportKind
 	(*AdoptSlicesRequest)(nil),        // 1: com.spiridonov.cowboy.corepb.AdoptSlicesRequest
@@ -1925,27 +2196,32 @@ var file_pkg_corepb_ingester_proto_goTypes = []any{
 	(*AdvanceStreamsResponse)(nil),    // 26: com.spiridonov.cowboy.corepb.AdvanceStreamsResponse
 	(*GetStreamProgressRequest)(nil),  // 27: com.spiridonov.cowboy.corepb.GetStreamProgressRequest
 	(*GetStreamProgressResponse)(nil), // 28: com.spiridonov.cowboy.corepb.GetStreamProgressResponse
-	(*Slice)(nil),                     // 29: com.spiridonov.cowboy.corepb.Slice
-	(*Counters)(nil),                  // 30: com.spiridonov.cowboy.corepb.Counters
-	(*StreamProgress)(nil),            // 31: com.spiridonov.cowboy.corepb.StreamProgress
-	(*StagedSlice)(nil),               // 32: com.spiridonov.cowboy.corepb.StagedSlice
-	(*Matcher)(nil),                   // 33: com.spiridonov.cowboy.corepb.Matcher
+	(*StreamShardCount)(nil),          // 29: com.spiridonov.cowboy.corepb.StreamShardCount
+	(*SetStreamShardsRequest)(nil),    // 30: com.spiridonov.cowboy.corepb.SetStreamShardsRequest
+	(*SetStreamShardsResponse)(nil),   // 31: com.spiridonov.cowboy.corepb.SetStreamShardsResponse
+	(*Slice)(nil),                     // 32: com.spiridonov.cowboy.corepb.Slice
+	(*Counters)(nil),                  // 33: com.spiridonov.cowboy.corepb.Counters
+	(*StreamProgress)(nil),            // 34: com.spiridonov.cowboy.corepb.StreamProgress
+	(*StreamShards)(nil),              // 35: com.spiridonov.cowboy.corepb.StreamShards
+	(*StagedSlice)(nil),               // 36: com.spiridonov.cowboy.corepb.StagedSlice
+	(*Matcher)(nil),                   // 37: com.spiridonov.cowboy.corepb.Matcher
 }
 var file_pkg_corepb_ingester_proto_depIdxs = []int32{
-	32, // 0: com.spiridonov.cowboy.corepb.AdoptSlicesRequest.slices:type_name -> com.spiridonov.cowboy.corepb.StagedSlice
+	36, // 0: com.spiridonov.cowboy.corepb.AdoptSlicesRequest.slices:type_name -> com.spiridonov.cowboy.corepb.StagedSlice
 	3,  // 1: com.spiridonov.cowboy.corepb.ListSlicesResponse.slices:type_name -> com.spiridonov.cowboy.corepb.SliceInfo
 	0,  // 2: com.spiridonov.cowboy.corepb.Report.kind:type_name -> com.spiridonov.cowboy.corepb.ReportKind
 	12, // 3: com.spiridonov.cowboy.corepb.ListReportsResponse.reports:type_name -> com.spiridonov.cowboy.corepb.Report
-	33, // 4: com.spiridonov.cowboy.corepb.QueryRecentRequest.matchers:type_name -> com.spiridonov.cowboy.corepb.Matcher
+	37, // 4: com.spiridonov.cowboy.corepb.QueryRecentRequest.matchers:type_name -> com.spiridonov.cowboy.corepb.Matcher
 	18, // 5: com.spiridonov.cowboy.corepb.RecentStream.entries:type_name -> com.spiridonov.cowboy.corepb.RecentEntry
 	19, // 6: com.spiridonov.cowboy.corepb.QueryRecentResponse.streams:type_name -> com.spiridonov.cowboy.corepb.RecentStream
 	24, // 7: com.spiridonov.cowboy.corepb.AdvanceStreamsRequest.streams:type_name -> com.spiridonov.cowboy.corepb.StreamThrough
 	23, // 8: com.spiridonov.cowboy.corepb.GetStreamProgressRequest.streams:type_name -> com.spiridonov.cowboy.corepb.TenantStream
-	9,  // [9:9] is the sub-list for method output_type
-	9,  // [9:9] is the sub-list for method input_type
-	9,  // [9:9] is the sub-list for extension type_name
-	9,  // [9:9] is the sub-list for extension extendee
-	0,  // [0:9] is the sub-list for field type_name
+	29, // 9: com.spiridonov.cowboy.corepb.SetStreamShardsRequest.streams:type_name -> com.spiridonov.cowboy.corepb.StreamShardCount
+	10, // [10:10] is the sub-list for method output_type
+	10, // [10:10] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_pkg_corepb_ingester_proto_init() }
@@ -1961,7 +2237,7 @@ func file_pkg_corepb_ingester_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_corepb_ingester_proto_rawDesc), len(file_pkg_corepb_ingester_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   31,
+			NumMessages:   35,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

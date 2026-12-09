@@ -96,7 +96,7 @@ func TestPow2ceil(t *testing.T) {
 
 // DESIGN.md section 8 once gave the staging PUTs and the slice GETs of profiles A and B for a buffer of 128 MiB or 1 s. The model, with
 // the same Distributors, flush size and shards and that interval, must give the same: it is the arithmetic, not the choice of the
-// interval, that this pins (the interval is 250 ms now, D33).
+// interval, that this pins (the interval is 250 ms now, DESIGN.md 5.1).
 func TestDesignSectionEightIsReproducedForAOneSecondBuffer(t *testing.T) {
 	oneSecond := func(in Inputs) Inputs { in.DistributorFlushInterval = time.Second; in.ObjectsPerFlush = 1; return in }
 	a := Run(oneSecond(profiles["A"])).Avg
@@ -111,7 +111,7 @@ func TestDesignSectionEightIsReproducedForAOneSecondBuffer(t *testing.T) {
 	require.InEpsilon(t, b.Dist.ObjStaged/128, b.Ing.SliceBytes, 1e-9)
 }
 
-// R17 says one entry per line puts 525,000 appends a second on a shard at profile B (lines of 150 B). That is the worst case, in
+// DESIGN.md 11.2 says one entry per line puts 525,000 appends a second on a shard at profile B (lines of 150 B). That is the worst case, in
 // which every line is a stream of its own; the traffic of the reference cell is far more skewed (most lines are in few streams), so
 // without any agent batching the model is below it, and with batching far below.
 func TestOneEntryPerLineIsTheWorstCaseOfR17(t *testing.T) {
@@ -122,7 +122,7 @@ func TestOneEntryPerLineIsTheWorstCaseOfR17(t *testing.T) {
 
 	agentPushPeriod = 0
 	worst := Run(in).Avg.Ing.Appends
-	require.LessOrEqual(t, worst, 525000*1.05, "R17's bound")
+	require.LessOrEqual(t, worst, 525000*1.05, "DESIGN.md 11.2's bound")
 	require.Greater(t, worst, 100000.0)
 
 	agentPushPeriod = 5
@@ -163,7 +163,7 @@ func TestChurnComesFromTheClassTableUnlessOverridden(t *testing.T) {
 	require.InEpsilon(t, want, w.NewPerSec, 1e-9)
 	// small tenants churn more than the big ones
 	require.Greater(t, w.Classes[0].Distinct, w.Classes[len(w.Classes)-1].Distinct)
-	// and the cell is inside D18's 3 to 5
+	// and the cell is inside DESIGN.md 8's 3 to 5
 	require.InDelta(t, 4, w.Distinct/streams, 1)
 
 	in.DistinctPerWindow = 3
@@ -464,7 +464,7 @@ func TestFindingsAreStable(t *testing.T) {
 	for _, f := range findings(Run(oneShard)) {
 		one += f + "\n"
 	}
-	require.Contains(t, one, "IdService", "one shard cannot take them (the reason it is sharded, D28)")
+	require.Contains(t, one, "IdService", "one shard cannot take them (the reason it is sharded, DESIGN.md 5.3)")
 
 	in := profiles["prod"]
 	for _, f := range findings(Run(in)) {
@@ -603,7 +603,7 @@ func TestListingEveryUnfinalizedSliceInALongBucketReadsTheCoreToDeath(t *testing
 	require.Greater(t, Run(in).Sust.Ing.ListSliceBytes, 1e9)
 }
 
-// Every replica reads the list of the slices from its own core, in the process, the followers too (a worker on every replica, M2): the
+// Every replica reads the list of the slices from its own core, in the process, the followers too (a worker on every replica, DESIGN.md 9.2): the
 // list does not cross the network or a zone, whatever its size.
 func TestTheListOfTheSlicesNeverLeavesTheReplica(t *testing.T) {
 	in := profiles["prod"]
@@ -653,7 +653,7 @@ func TestHalfAnHourBetweenTouchesTakesTheIdServiceUnderItsLimit(t *testing.T) {
 	require.NotContains(t, f30, "IdService")
 }
 
-// The IdService is sharded by tenant partition (D28) and the model takes the partitions to spread evenly: a shard sees its share of the
+// The IdService is sharded by tenant partition (DESIGN.md 5.3) and the model takes the partitions to spread evenly: a shard sees its share of the
 // cell's rows, and every Distributor still sends each shard a batch of its own on every touch interval.
 func TestMoreIdServiceShardsDivideWhatAShardSees(t *testing.T) {
 	in := profiles["B"]
@@ -849,7 +849,7 @@ func TestAgeEdgesAreBlurredBurstsNotSmoothLoad(t *testing.T) {
 	}
 }
 
-// A push waits for the object to be cut and then for the PUT, on top of what it costs today besides the Kafka produce (D33).
+// A push waits for the object to be cut and then for the PUT, on top of what it costs today besides the Kafka produce (DESIGN.md 5.1).
 func TestAckLatencyIsTheBufferThePutAndTheHandling(t *testing.T) {
 	for _, name := range profileOrder {
 		d := Run(profiles[name]).Avg.Dist
@@ -915,7 +915,7 @@ func TestThePutTimeMatchesWhatWarpStreamSees(t *testing.T) {
 }
 
 // A buffer cut into K objects by key range: each object is a K-th of the size, so it is written faster, and an Ingester shard reads
-// only the object or objects that overlap its range, so the slice GETs, the expensive line, do not change (D34).
+// only the object or objects that overlap its range, so the slice GETs, the expensive line, do not change (DESIGN.md 5.1).
 func TestAnObjectPerKeyRangeLeavesTheSliceGETsAndShrinksTheObjects(t *testing.T) {
 	in := profiles["B"]
 	in.ObjectsPerFlush = 1
@@ -967,7 +967,7 @@ func TestTheDesignProfilesCutTheirBuffersSoThatAckStaysWithinToday(t *testing.T)
 }
 
 // The objects of a cut have one route, so they are one call to one StagingService shard: the writes the service takes fall with the
-// objects per cut while the bytes in them do not (D30, D34).
+// objects per cut while the bytes in them do not (DESIGN.md 5.4 and 5.1).
 func TestTheObjectsOfACutAreOneRegistration(t *testing.T) {
 	in := profiles["B"]
 	in.ObjectsPerFlush = 1

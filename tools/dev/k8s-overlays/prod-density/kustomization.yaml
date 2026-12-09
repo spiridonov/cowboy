@@ -1,0 +1,40 @@
+# The dev cluster for the density of a production cell: 2M streams (a million for each GB/s of lines, the realistic load's own ratio, against the
+# 0.82M for each GB/s that cell 021 holds in each zone of its ingesters on 2026-12-06) at 1.6 to 2.4 GB/s, on 24 nodes with the zstd records. In
+# tools/dev/k8s:
+#
+#   ./nodes.sh 24                         and in config.yaml INGESTER_SHARDS "64", STAGING_SHARDS "16", INDEXER_SHARDS "8", IDSERVICE_SHARDS "32",
+#                                         FLUSH_MAX_AGE "10m", LOCAL_RETAIN "1m", and the stream limits of the big tenants for 2M streams
+#                                         (cd ../loadgen && go run ./cmd/tenantlimits -streams 2000000)
+#                                         with -factor 3 (a stream that the load replaces under new labels counts against its tenant's limit for 2 h more)
+#   OVERLAY=../k8s-overlays/prod-density ./up.sh
+#   LOAD=realistic PARALLELISM=26 K6_CPU=7 VUS=2000 MBPS=62 TOTAL_STREAMS=2000000 SEED_STREAMS=190 SEED_SECONDS=600 RAMP_SECONDS=300 ./failover.sh   (MODE=none)
+#
+# It is two-gbps with an object store that holds what the run puts in it: the staging objects of the flush age and the chunks of everything flushed
+# since, 1.5 TB in an hour at 2 GB/s (two-gbps' 8 volume servers hold 1.6 TiB), and 18 gateways that keep 2M streams in their caches (3.3 GiB each,
+# a quarter of their CPU in the collections at 12 gateways and GOGC 100): a collection for each doubling of the heap, with a limit above it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../two-gbps
+patches:
+  - target: {kind: Deployment, name: cowboy-s3-volume}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/volumes/0/ephemeral/volumeClaimTemplate/spec/resources/requests/storage
+        value: 200Gi
+      - op: replace
+        path: /spec/template/spec/volumes/1/ephemeral/volumeClaimTemplate/spec/resources/requests/storage
+        value: 200Gi
+  - target: {kind: Deployment, name: cowboy-gateway}
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 18
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/limits/memory
+        value: 16Gi
+      - op: add
+        path: /spec/template/spec/containers/0/env
+        value:
+          - {name: GOGC, value: "200"}
+          - {name: GOMEMLIMIT, value: 14GiB}

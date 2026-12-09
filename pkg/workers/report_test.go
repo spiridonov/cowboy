@@ -284,12 +284,20 @@ func TestReportsOwedToAFailingShardDoNotHoldUpTheOthers(t *testing.T) {
 	require.Equal(t, idsB, sortedIDs(ing.ackedIDs()), "the shard that is up is delivered and acknowledged, in the call that failed")
 	require.Equal(t, idsA, ing.owedIDs())
 	calls := stg.takeReports()
-	require.Len(t, calls, 3, "a call for A for each page and a call for B")
-	require.Len(t, calls[0].req.Adopted, 5000, "at most 5,000 marks in one call")
-	require.Equal(t, "A", calls[0].shard)
-	require.Len(t, calls[1].req.Adopted, 500)
-	require.Equal(t, "B", calls[2].shard)
-	require.Len(t, calls[2].req.Adopted, onB)
+	// a call takes at most MaxReportObjects objects (an update of the StagingService is one transaction): a page of one shard is cut to them
+	perPage := func(n int) int { return (n + corepb.MaxReportObjects - 1) / corepb.MaxReportObjects }
+	require.Len(t, calls, perPage(5000)+perPage(onA-5000)+perPage(onB), "the calls for A for each page, and the calls for B")
+	marksOf := map[string]int{}
+	for i, c := range calls {
+		require.LessOrEqual(t, len(c.req.Adopted), corepb.MaxReportObjects, "call %d", i)
+		marksOf[c.shard] += len(c.req.Adopted)
+		if i < perPage(5000)+perPage(onA-5000) {
+			require.Equal(t, "A", c.shard)
+		} else {
+			require.Equal(t, "B", c.shard)
+		}
+	}
+	require.Equal(t, map[string]int{"A": onA, "B": onB}, marksOf)
 
 	// the next call starts from the front of the outbox again, and meets the reports that were left
 	ing.listReports = nil
@@ -415,7 +423,15 @@ func TestACallEndsWhenTheCoreCannotAcknowledge(t *testing.T) {
 
 	require.ErrorContains(t, w.ReportSlicesOnce(context.Background()), "injected AckReports failure")
 	require.Len(t, ing.listReports, 1, "the second page is not read")
-	require.Len(t, stg.takeReports(), 2, "the first page was delivered, to both shards")
+	delivered := 0
+	shardsCalled := map[string]bool{}
+	for _, c := range stg.takeReports() {
+		require.LessOrEqual(t, len(c.req.Adopted), corepb.MaxReportObjects)
+		delivered += len(c.req.Adopted)
+		shardsCalled[c.shard] = true
+	}
+	require.Equal(t, 5000, delivered, "the first page was delivered")
+	require.Len(t, shardsCalled, 2, "to both shards")
 	require.Len(t, ing.owedIDs(), 5001)
 }
 

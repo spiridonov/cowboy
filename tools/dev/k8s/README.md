@@ -49,7 +49,7 @@ section after the prices measures the same cluster with realistic traffic, and i
 | RAM | 8.4 GiB of nodes (2.1 GiB working set each, 3.7 peak) and 4 GiB of gateways (1.0 each, 1.4 peak) | 25 GiB | no chunks are held in memory: the lines are on the disk for `LOCAL_RETAIN` and the flush |
 | pods | 4.1 nodes and 4.1 gateways | 8 | a node is 245 MB/s of pushes and 12 cores, a gateway 245 MB/s and 3.5 |
 | volumes | 12 GiB used (3 GiB a node), 0.38 GB/s of writes | 4 volumes of 20 GiB, gp3 at 250 MB/s | writes are 0.38 of the push rate here (a node 93 MB/s) and 1.1 for real text in thin streams (below): 125 MB/s of gp3 is enough here and not for real logs |
-| object store requests | 18 staging PUTs a second; slice GETs 585 x G^2 a second (G in GB/s: 585 at 1, 20,000 at 5.9) | | a gateway cuts every 250 ms whatever the load, and the GETs are cuts x shards x replicas (DESIGN.md R2): cuts and shards both grow with the rate, so the GETs grow with its square. Counted from the design with the run's cuts (105 a second) and 64 shards, not read from the store |
+| object store requests | 18 staging PUTs a second; slice GETs 585 x G^2 a second (G in GB/s: 585 at 1, 20,000 at 5.9) | | a gateway cuts every 250 ms whatever the load, and the GETs are cuts x shards x replicas (DESIGN.md 11.1): cuts and shards both grow with the rate, so the GETs grow with its square. Counted from the design with the run's cuts (105 a second) and 64 shards, not read from the store |
 | object store bytes | 0.22 GB/s in (chunks 0.15, staging objects 0.065), 0.17 GB/s out | | the three replicas of a shard read the staging objects (3 x 0.065 = 0.2 of it is the nodes' 0.17 down); the gateway's zstd makes them 15 times smaller than the lines, the chunks (snappy) 7 times |
 | the stand-in store | 6.6 cores | | SeaweedFS (S3 gateways 3.9, volume servers 2.1, filer 0.4 cores a GB/s): not Cowboy's, a real S3 is priced by request and by byte |
 
@@ -94,7 +94,7 @@ That is 106 cores and 26 GiB for each GB/s (153 in the next window), against 65 
 same components: 1.9 to 3.0 times less CPU for each GB/s of the bytes the prod Distributors receive, 2.4 to 3.8 times for each GB/s of lines (a fifth of those bytes are structured metadata, which the prototype drops).
 At m7i list prices, 106 cores used are $3.9k a month for each GB/s at full use, $5.6k with the next window's. It is not a pass: the cluster did not take what it was offered, and the cores are those of nodes whose volumes were the limit.
 
-Found on the way (DESIGN.md R29, R30, Q23):
+Found on the way (DESIGN.md 11.2 and 11.1, Q23):
 
 * The volumes are the limit at real text. The IOPS of the class (4,000) were passed at every size of cell, from 0.3 to 1.4 GB/s; Raft's fsyncs wait behind the writes, and then shards lose their leaders. Which writes are the stream files
   and which are Raft and Badger was not separated. These 12 volumes took 1.4 GB/s at best; more needs volumes with the IOPS (io2, or an instance's NVMe), and the only classes of the cluster with more are `Retain`.
@@ -217,9 +217,9 @@ and then it is the first thing to take away (at about 650 MB/s of pushes it is t
 S3_ENDPOINT: ""            # empty is Amazon S3; another store: host:port, without a scheme
 S3_BUCKET: "my-bucket"
 S3_REGION: "eu-west-1"
-S3_PREFIX: "cowboy-dev/"   # keys go under it, so a bucket can be shared
+S3_PREFIX: "cowboy-dev/"   # keys go under it, so a bucket can be shared (Amazon S3 needs one: the client does not start without)
 S3_INSECURE: "false"       # true is plain HTTP
-S3_CREATE_BUCKET: "false"
+S3_CREATE_BUCKET: "false"   # not on Amazon S3: the client refuses it there
 ```
 
 and give the pods the keys of the bucket (or, on EKS, the role of their service account: with no keys in the secret the client takes the
@@ -231,6 +231,62 @@ kubectl --context dev-us-east-0 -n cowboy create secret generic cowboy-s3-creden
   --from-literal=AWS_ACCESS_KEY_ID=... --from-literal=AWS_SECRET_ACCESS_KEY=...
 kubectl --context dev-us-east-0 -n cowboy label secret cowboy-s3-credentials app.kubernetes.io/part-of=cowboy-dev   # so that down.sh and up.sh know it is Cowboy's
 ```
+
+## The bucket of a Loki cell
+
+`OVERLAY=../k8s-overlays/five-gbps-loki-bucket` is `five-gbps-density` with the data bucket of the Loki cell that the namespace holds as its object store (`dev-us-east-0-loki-dev-002-data`, us-east-2), instead of the SeaweedFS: the keys of the run are under `cowboy/five-gbps/` and nothing else of the bucket is Cowboy's. It needs an image that has `cowboy objstore` (`./build-push.sh`).
+
+```bash
+SHARED_NAMESPACE=1 NAMESPACE=loki-dev-002 OVERLAY=../k8s-overlays/five-gbps-loki-bucket ./up.sh
+...                                                         # the load, as for five-gbps-density
+SHARED_NAMESPACE=1 NAMESPACE=loki-dev-002 ./down.sh         # shows what it will delete in the bucket too, asks, purges, then deletes the cluster
+```
+
+What keeps the run out of Loki's objects:
+
+* **The client.** Every call of `objstore.S3` (put, get, range, size, delete, list) goes under the prefix, which has to end in `/` (the client adds it). A bucket on Amazon S3 is refused without a prefix, and is never made (`S3_CREATE_BUCKET`). Cowboy lists the bucket nowhere but in `cowboy objstore`: a delete is of a key a Distributor wrote and the StagingService registered (`staging/<gateway>-<time>-<n>/<j>.cpb`, `chunks/<tenant>/...`).
+* **`up.sh`** runs `cowboy objstore check --expect-empty` first (`objstore.sh`, a pod of the nodes' service account): the role can write and read under the prefix, and there is nothing under it, so that a run does not start over the objects of another. A cluster that is up is checked without the second.
+* **`down.sh`** runs `cowboy objstore purge` before it deletes anything: a dry run that says how many objects and bytes are under the prefix, and, after you say yes, the delete. If the purge fails nothing of the cluster is deleted, and `./down.sh` can be run again. `objstore.sh` takes only a prefix of the form `cowboy/NAME/`, and `purge` in the client refuses a bucket with no prefix at all.
+* **The secret of the SeaweedFS** (`cowboy-s3-credentials`, which `up.sh` still makes) is taken out of the pods: its keys would be used before the role is. `kubectl kustomize ../k8s-overlays/five-gbps-loki-bucket | grep -c cowboy-s3-credentials` is 0.
+
+What it does not do: **the pods run as the service account `loki`, so they hold Loki's role on the whole bucket**, and IAM does not stop a Cowboy process from reading or deleting anything in it. The prefix is kept by Cowboy's code and by the scripts, not by AWS. For IAM to keep it, make a role of its own for a service account `cowboy` that may read, write and delete `arn:aws:s3:::<bucket>/cowboy/*` and list the bucket for the prefix `cowboy/*`, and set `S3_SERVICE_ACCOUNT` and the `serviceAccountName` of the patches of the overlay to it.
+
+**The one run on Loki's bucket (2026-12-08) slowed Loki down** (DESIGN.md section 8 and DESIGN.md 11.4): at 1.4 to 1.9 GB/s of pushes S3 answered the nodes with 503 `SlowDown`, the flush fell behind, and for 17 minutes the 99th percentile of Loki's own uploads, range reads, listings and deletes on the bucket was 10 to 40 times what it had been, with a few of its requests failing (0.1 to 0.2 a second of about 200). It was seen at minute 30, because the check of Loki's metrics was not on a timer. So: **start such a run below 1.4 GB/s, and check the cell's own requests to the bucket every two minutes from the first minute of the load, and stop the load at the first sign** (the cell's metrics, `dev-cortex` in Grafana ops, `namespace="loki-dev-002"`):
+
+```promql
+# operations that never fail at rest: any rate above 0 is a sign (`get` fails 47 times a second at rest, and is left out)
+sum(rate(loki_objstore_bucket_operation_failures_total{namespace="loki-dev-002", operation!="get"}[2m]))
+# at rest: upload 0.10 s, get_range 0.59 s, iter 0.10 s, delete 0.10 s; the run's slowdown was 2.0, 5.0, 4.0 and 1.0 s
+histogram_quantile(0.99, sum by (le, operation) (rate(loki_objstore_bucket_operation_duration_seconds_bucket{namespace="loki-dev-002", operation=~"upload|get_range|iter|delete"}[2m])))
+```
+
+To stop at once: `kubectl scale deployment/cowboy-gateway --replicas=0` and `kubectl scale statefulset/cowboy-node --replicas=0` take every request of Cowboy's off the bucket (the cluster and its objects stay for `./down.sh`). The prefix of the run held 2.2 million chunk objects of 17 to 22 KB and 19,000 staging objects, and `down.sh` deleted them at `--max-per-second` 1000 (the default of `cowboy objstore purge`): about 40 minutes, with the dry run it shows first stopping at the count of 100,000 (a purge that is interrupted is run again: it lists what is left). The role of the cell's `loki` service account may not list unfinished multipart uploads (`s3:ListBucketMultipartUploads` is denied), so `purge` cannot abort the upload of a large put that was stopped, and says so in a warning: the bucket bills the parts until a lifecycle rule, or somebody who may, aborts it.
+
+What to know: a bucket that other things use is not the SeaweedFS to be measured. S3 gives a prefix its request rate as it splits the partitions, so a run that starts at once with 13,000 range GETs a second can see 503 `SlowDown` (the run climbs in rungs for that); watch the error rate of Loki's own requests to the bucket during the run, and stop if it moves. The bucket's lifecycle rules and versioning are not Cowboy's to read: with versioning on, `purge` leaves the old versions to the bucket's rules. Data that goes to S3 from the nodes leaves the cluster by the route the cluster has to S3 (a gateway endpoint costs nothing; a NAT gateway is paid by the GB).
+
+
+**The second run (2026-12-08, 1 h flush age on 150 nodes, DESIGN.md section 8 and DESIGN.md 11.4) showed where the slowdown comes from**: nothing was seen of the run for the first hour, with 13,000 slice range GETs a second and 17 staging PUTs a second of 100 to 300 MB, and the Loki cell slowed (listing p99 4 to 5 s, range read 2 to 4.5 s, upload 2 to 3 s, failures 0.1 to 0.56 a second) from the minute the first chunks were PUT (the ends of 5M runs, which S3 refused at 1,500 to 2,700 a second) until the nodes were scaled to 0, after which it was at its baseline in 3 minutes. Reading its metrics: **take a range query of one-minute steps and ignore its last point** (a scrape that is not yet complete made a p99 of 17.8 s and 120 s out of a few slow requests, and the next evaluation of the same minute said 0.25 s), and look for two or more minutes of it; the failure rate is the better sign than a p99 of a few requests. To stop at once, scale the nodes and the gateways to 0, as above: the load's own pods only stop the pushes, the wave of chunk PUTs goes on without them.
+
+**Taking the objects out takes time**: the second pass of the purge of that run deleted 7.69 million objects and 10.0 TB in 1 h 23 min (the first pass, with the older build, had done about 200,000): the chunks, of 640 KB on average (an hour of a stream's lines, not the 17 to 22 KB of the 10 minutes), and the staging objects of the 90 minutes of slices that were not finalized. `Purge` lists the prefix 1,000 keys a request and deletes them in requests of 1,000 with `PurgeWorkers` (4) in flight; the listing is the limit (1,100 keys a second at first, 1,500 to 1,600 later, whatever `PURGE_RATE`, 100 to 5000 keys a second for `objstore.sh` and so for `down.sh`, says). It changed nothing in the Loki cell's metrics at 440 to 1,600 deletes a second. `down.sh` keeps the cluster's volumes (63 TB of gp3, about $6 an hour) until the purge is done: a run with a flush age of 1 h should be stopped as soon as the wave has shown what it can. **Unfinished multipart uploads** (a gateway replaced or scaled to 0 while it was writing a 100 to 300 MB staging object leaves one) cannot be listed with Loki's role (`s3:ListBucketMultipartUploads` is denied, the purge says so): a lifecycle rule on `cowboy/` that aborts incomplete uploads after a day, or somebody who may list them, takes them out.
+## A flush age of 1 h or 2 h
+
+The ladders above ran with `FLUSH_MAX_AGE` 10m, which makes 6 to 12 times the chunk objects of 1 h or of the design's default of 2 h (5M streams over 600 s are 8,300 chunks a second on average, over 3,600 s 1,400, over 7,200 s 700: DESIGN.md 11.4). `OVERLAY=../k8s-overlays/five-gbps-realistic` (the SeaweedFS of the earlier runs) or `five-gbps-realistic-loki-bucket` (Loki's bucket, with the warning that goes with it) give the nodes 600 Gi of data volume each (`components/realistic-flush`: 33 TB of segments in 1 h at 5 GB/s, 425 GB a node; 66 TB for 2 h, then 1000 Gi) and, for the SeaweedFS, volume servers of 2 x 800 Gi and 16 GiB. The rest is as for the ladder, with `FLUSH_MAX_AGE "1h"` in `config.yaml` and:
+
+* **Nothing is flushed for the first hour**: a stream's first run ends 1 h after its first line, so the flush can be judged only after that (`RUNGS="0.36:15m,0.6:15m,1:90m"` takes 2 h 16 min with the seeding and the ramp; the rungs below the last show the push path and the object store, not the flush). `pace-report.py` and `PACE_ABORT` take their limit from the flush age (1.5 x 1 h), so a flush that never starts is not stopped by them for 1 h 30 min: watch the object store's errors and the backlog of unfinalized slices.
+* **The chunk writes come in bursts**: the ends of the runs come together (DESIGN.md Q22), at the seeding's end here, and the flush drains them at its own speed (2,000 to 3,000 chunks a second in the run on Loki's bucket, so 5M streams take about 33 minutes of each hour): a longer flush age makes the bursts rarer, not smaller.
+* **The slice reads do not shrink**: a cut every second is 4,700 range GETs a second at rung 1 and 13,000 at 5 GB/s whatever the flush age (DESIGN.md 11.1), which is more than S3 gives a prefix at first.
+* **Cost** (for 2.4 hours): 47 Ti of gp3 is about $5 an hour, the volume servers' 26 Ti about $3, and the machines about $65.
+* **What the one run at 1 h did** (2026-12-08, DESIGN.md section 8 and DESIGN.md 11.2): the first wave of age-cut runs, 5.15M chunks in 11 minutes at up to 17,000 a second, was taken by the flush and the SeaweedFS (filer 11 cores); the nodes at 12 GiB were not: their memory grew 0.07 GiB a minute on average, six were OOM-killed from 19:49 on, and a node that restarted needed half an hour to rebuild at its volume's 250 MB/s, with the 5 shards it shared with two others stalled. `components/realistic-flush` now gives the nodes 24 GiB and a `GOMEMLIMIT` of 18 GiB, which has not been tried; the volume's speed needs NVMe (below).
+* **What the run at 1 h on 150 nodes did** (2026-12-08, DESIGN.md section 8, DESIGN.md 11.4 and 11.2; `OVERLAY=../k8s-overlays/five-gbps-wide-loki-bucket`, Loki's bucket, which that cell's owners had said could slow down): `./nodes.sh 150` and `INGESTER_SHARDS "256"`, `STAGING_SHARDS "128"`, `INDEXER_SHARDS "64"`, `IDSERVICE_SHARDS "128"`, `FLUSH_MAX_AGE "1h"`, `LOCAL_RETAIN "1m"`, `DISTRIBUTOR_FLUSH_INTERVAL "2s"` and `DISTRIBUTOR_FLUSH_BYTES "536870912"` (the slice reads are gateways x Ingester shards x 3 / interval GETs a second: 13,000 with 34 gateways, 256 shards and 2 s, 26,000 with 1 s), `RAFT_LEADER_LEASE_TIMEOUT "2s"`, and then `LOAD=realistic PARALLELISM=85 K6_CPU=4 VUS=3500 MBPS=48 TOTAL_STREAMS=5000000 SEED_STREAMS=100 SEED_SECONDS=640 RAMP_SECONDS=300 RUNGS="0.36:15m,0.6:15m,1:110m" PACE_ABORT=1 SAMPLE=6 GATEWAY_SAMPLE=10 ./failover.sh` (`SAMPLE=6`: 150 `kubectl exec` loops are a lot for the API server, and 3.8 GB of samples became 11 GB; 3,500 VUs, because the push takes 3.5 s with a 2 s cut and 2,000 ran out at rung 3). It took 1.8, 3.0 and 4.1 to 4.2 GB/s, no node was OOM-killed or restarted, no leader changed in 1 h 55 min, and the first wave of age-cut runs met the object store's limit and not the nodes': S3 refused the chunk PUTs and the flush wrote 1,500 to 2,700 a second for 50 minutes, the Loki cell's calls slowed from the first of them (and not before, with 13,000 slice GETs a second for an hour), and `PACE_ABORT` stopped the load at 23:34. The Loki cell was back at its baseline 3 minutes after the nodes were scaled to 0. The pace lines of `failover.sh` end when the load is stopped: `cum.py`-like sums of `cowboy_ingester_runs_flushed_total` over the nodes' sample files say how far a wave is; the drain that `failover.sh` waits for takes the age and more (the second runs of the streams end an hour after the first's), so stop it (`kill` the script, then `REPORT=1 LABEL=... ./failover.sh`) when the wave is what is measured.
+* **Stop it by hand** when the pace line cannot say it: `touch .bench/LABEL/aborted` and `kubectl delete job cowboy-k6-load` is what `PACE_ABORT` does (`failover.sh` then drains and reports). A replica that is recovering reports an old slice age, and the line takes the largest over the replicas of a shard, so it can say `BEHIND` for a shard that its leader flushes: compare the replicas of a shard (`.bench/LABEL/metrics-cowboy-node-N.log`, `cowboy_ingester_oldest_slice_age_seconds` and `cowboy_ingester_leading`).
+
+## Local NVMe
+
+What the cluster has (read in 2026-12, with the rights of this user): the NodePool `loki-ssd-caches` on the EC2NodeClass `nvme-startup`, which mounts the first local NVMe disk at `/mnt/disks/ssd0`. It allows `i4i.xlarge` only, in us-east-2a, with the taint `type=local-ssd:NoSchedule`, and Loki's `bloom-gateway` and `memcached-extstore` use it (hostPath, 0 replicas at the time). **This user cannot create NodePools or EC2NodeClasses** (`kubectl auth can-i create nodepools.karpenter.sh` is no), so a pool for Cowboy is something the owners of the cluster make. A Cowboy node requests 6 vCPU, so an `i4i.xlarge` (4 vCPU) does not take one; the sizes that fit are `i4i.4xlarge` (16 vCPU, 128 GiB, one 3.75 TB disk: 2 nodes with 1.9 TB each, 39 machines, about $53 an hour for 78 nodes) and `i4i.8xlarge` (32 vCPU, 256 GiB: 4 nodes with 937 GB each, which holds the 850 GB of a 2 h run, 20 machines, about $55 an hour; the node class mounts one of its two disks). The data and Raft volumes would be hostPath directories of that disk (`subPathExpr` of the pod's name, with an init container that makes them the node's user's), which the namespace allows, and they do not outlive the machine: a replica that loses its disk catches up from the object store (DESIGN.md 5.5), as it does after a lost EBS volume.
+
+**The run at 1 h made the case for it**: a node that restarted rebuilt at 220 to 245 MB/s, the 250 MB/s of its gp3 (228 GB in 17 minutes, of about 425 GB), and the shards it shared with two other nodes stalled for as long; a local disk does a gigabyte a second or more, which makes that half an hour a few minutes, and the leader of the shards is not slowed to 12 ms a read by the rebuilds of its replicas.
+
+What it buys, by the numbers of the runs: the Raft device of a node did 15 to 26 MB/s at 1.9 ms a write on gp3, which a local disk does in about 0.1 ms, but a registration took 9 to 12 ms with the core's apply at 0.3 ms, so the fsync is less than a fifth of a commit; the bigger change is that the data volume stops being the limit of a node (gp3 at 250 MB/s against 118 MB/s of segment writes a node at 5 GB/s, 40 to 60 MB/s of it read back) and that the I/O pressure that went with the leader changes cannot come back.
 
 ## What a change of leader costs: `failover.sh`
 
@@ -248,9 +304,38 @@ For 2 GB/s of the realistic load, `../k8s-overlays/two-gbps` (on `realistic`: 12
 is the first thing to fail (the S3 gateways are killed for their memory), the nodes' volumes the second (gp3 at 250 MB/s: 24 nodes take 2.2 GB/s and no more, and then a failure sets off a storm of leader changes), so offer 60 to 70% of what
 the steady measurement (`MODE=none`) took if the run is to include a kill. `down.sh` asks before it deletes and needs `-y` when it does not run in a terminal.
 
+For the stream count of a prod cell, `../k8s-overlays/prod-density` (on `two-gbps`: 18 gateways of 16 GiB with GOGC 200, volume servers of 200 GiB each) with 24 nodes, `INGESTER_SHARDS` 64, `STAGING_SHARDS` 16, `INDEXER_SHARDS` 8, `IDSERVICE_SHARDS` 32,
+`FLUSH_MAX_AGE` 10m, `LOCAL_RETAIN` 1m, and `TENANT_STREAM_LIMITS` from `cd ../loadgen && go run ./cmd/tenantlimits -streams 2000000 -factor 3`. **The limits need the factor 3 for a run of more than an hour**: the load replaces the pod of each stream about every 2 h
+under new labels, a stream counts against its tenant's limit for 2 h after its last push, and a tenant that is limited at 1.5 times its streams (the default of the tool) is refused with 429 from about the 50th minute after the seeding. The partitions of a tenant follow its limit,
+so a new limit is a new cluster. Then `LOAD=realistic PARALLELISM=26 K6_CPU=4 VUS=1500 MBPS=56 TOTAL_STREAMS=2000000 SEED_STREAMS=190 SEED_SECONDS=600 RAMP_SECONDS=300 DURATION=1860s MODE=none OBSERVE=600 ./failover.sh`: the seeding takes 10 minutes
+(2M streams at 190 streams a second a pod), and the first flush of the population comes 10 minutes after it ends. It took 1.47 GB/s of the 1.8 offered (DESIGN.md section 8). `failover.sh` does not sample the disks: during a run, `kubectl exec` into a node and read
+`/sys/fs/cgroup/io.pressure`, `/sys/fs/cgroup/cpu.stat` and `/proc/diskstats` (the volume's device is the one `df /data` names).
+
+`../k8s-overlays/raft-volume` is that cluster with the Raft log of each node on a volume of its own (a second claim, `raft-cowboy-node-N`, 20 Gi of the same class, mounted at `/data/raft`: Monstera has one log store for the node, at `<data-dir>/raft`, so the volume is the node's, not each replica's). Everything else is the same, so are the
+settings above. The log's fsyncs no longer wait behind the segments' writes: the registration of a staging object took 10 to 70 ms and not 0.4 to 0.7 s, and the cluster took the 1.8 GB/s offered (DESIGN.md 11.3, section 8). `down.sh` deletes the second claim with the first. The samplers read `/proc/diskstats`
+for the device of each: `df /data/raft` names the log's.
+
+**A run is judged on the pace of the flush, not only on the rate the gateways took.** A cluster takes pushes at a rate its flush cannot keep up with for many minutes (the 1.8 GB/s of `.bench/pd-raft` was accepted with 15 of 64 shards 15 minutes behind after half an hour, and 55 after three quarters),
+and a run that stops at the first sign says all it can. `failover.sh` prints a line a minute from the first flush wave on (`pace-report.py --live`): how many shards have a lag (the age of the oldest slice not finalized) over 1.5 times the flush age, and how many leaders changed in the last 3 minutes.
+`PACE_ABORT=1` stops the load after 3 minutes of lag, and goes on to the drain and the report. At the end `pace-report.py` (also run by itself on a run's directory: `python3 -I pace-report.py ../../../.bench/<label>`) prints, for the last 10 minutes of the load, a verdict
+(**THE FLUSH KEEPS PACE** only if no shard's lag was over the limit, the backlog of unfinalized slices did not grow by more than 15%, and the flush was busy no more than 60% of the time at the 90th percentile and 80% on the busiest shard, so that it has room to catch up), and
+what moved the leaders: the changes by node and replica set, how many came together on one node, the length of the terms, and, from the node health metrics (`cowboy_node_*`: the pressure, memory events, disk and network counters of the node and a canary that counts the times the process did not run, `pkg/nodehealth`),
+what the node that lost a leadership saw just before. The samples are `SAMPLE` seconds apart plus the 1 to 2 s that a `kubectl exec` takes: the counters are what makes that enough.
+
 Look at `kubectl get events` for `Evicted` afterwards (the report says what it found in `evictions.txt`): an eviction in the middle of the run is a second kill.
 
+**The 5 GB/s ladder** (`../k8s-overlays/five-gbps-density`, which `up.sh` and the comment of the overlay describe: `./nodes.sh 78`, 128/32/16/64 shards, 34 gateways of 24 GiB, 28 S3 gateways and 16 volume servers of 2 x 400 Gi, `DISTRIBUTOR_FLUSH_INTERVAL` 1s so that the object store takes 13,000 range GETs a second and not 52,000, `tenantlimits -streams 5000000 -factor 3`):
+`LOAD=realistic PARALLELISM=85 K6_CPU=4 VUS=2000 MBPS=48 TOTAL_STREAMS=5000000 SEED_STREAMS=100 SEED_SECONDS=640 RAMP_SECONDS=300 RUNGS="0.36:25m,0.6:15m,1:20m" PACE_ABORT=1 SAMPLE=3 GATEWAY_SAMPLE=10 ./failover.sh`.
+`RUNGS` (load-realistic.js) holds fractions of the rate for given times; the run takes about 80 minutes, `pace-report.py` gives a verdict for each rung and the highest rung at which the flush kept pace. Bringing up 160 pods takes 10 to 15 minutes if Karpenter has to make machines. The run of 2026-12-08 (`LABEL=five-gbps-2`, the object store's volume servers on persistent claims, `RAFT_LEADER_LEASE_TIMEOUT=2s`): the flush kept pace at 1.82 and 3.02 GB/s with 1 change of leader in 37 minutes; at 4.1 to 4.75 GB/s (rung 3) it did not (busy 61 to 97%, 2 to 4% of the pushes refused), with the test's object store as the likely limit (DESIGN.md section 8). The gateways' cut metrics (`cowboy_distributor_*`) are in `metrics-gateway-*.log`; `kubectl top` of the object store's pods is not sampled: take it by hand during the top rung.
+
+**Raft settings** (config.yaml, `RAFT_STORE`, `RAFT_COMMIT_TIMEOUT`, `RAFT_HEARTBEAT_TIMEOUT`, `RAFT_ELECTION_TIMEOUT`, `RAFT_LEADER_LEASE_TIMEOUT`; the flags of `cowboy run node`; Monstera's docs/raft-tuning.md): the log store is `badger-per-node` unless `RAFT_STORE` says `raft-wal` or `badger-per-replica`,
+and a store cannot change over a node's data (`down.sh`, `up.sh`). The commit timeout of Monstera is 250 ms; the lease of a leader 500 ms, up to the heartbeat timeout (2 s), which is what a stall of a node's process must stay under to move no leader (at 2 s the 78-node ladder had 1 change of leader in 37 minutes, against 28 in 23 with 500 ms). `raft-wal` does not take the log's fsyncs out of the segments' queue on a shared volume
+(DESIGN.md 11.3): for that the log needs a volume of its own (`../k8s-overlays/raft-volume`).
+
 ## Things to know
+
+* **The object store's volumes die with their pods, unless they are persistent.** In `../k8s-overlays/five-gbps-density` the volume servers (`cowboy-s3-volume`) are a StatefulSet with claims of their own (`d1-cowboy-s3-volume-N`, `d2-...`; `down.sh` deletes them), and a pod that is killed comes back to its volumes. In the other overlays the claims of `cowboy-s3-volume` are ephemeral: a volume server that is killed (from outside the test: the 5 GB/s run lost one at 20:57:54 with no reason in the events) takes its volumes, and the staging objects that were in them, and the shards that need those objects stop for good (DESIGN.md 11.2): start again with `./down.sh` and `./up.sh`. `PACE_ABORT=1` ends the run three minutes after it.
+* **A machine of the shared cluster can be broken for volumes.** Karpenter made one whose `ebs-csi-node` could not reach the API server (CrashLoopBackOff): the pods that landed there stayed `Init`, the claims of the pods it was nominated for stayed Pending with a `selected-node` that never worked, and `up.sh` timed out on the bootstrap Job at 15 minutes. We cannot cordon a machine here (no rights on nodes). What worked: a Deployment with `nodeName` set to that machine, labelled as Cowboy's and named `cowboy-*`, which requests the CPU and memory the machine has left (read them from `kubectl describe node`; a request over what is free is refused by the kubelet with `OutOfmemory`, and the Deployment makes pods again for ever, so check it), then deleting the pods that were stuck and their Pending claims, then `./up.sh` again.
 
 * **Replicas are spread evenly over the nodes.** Each shard has three replicas, and `cmd/cowboy-cluster-config` puts them round and round
   the nodes (the `monstera config add-application` command chooses at random: with six nodes one draw gave a node 11 of the 16 Ingester
@@ -275,11 +360,11 @@ Look at `kubectl get events` for `Evicted` afterwards (the report says what it f
   | 3 nodes, default volumes (125 MB/s) | 154 | 82 | the volumes: each node writes every line |
   | 3 nodes, 250 MB/s volumes | 154 | 126 | still the volumes, and 4 Ingester shards |
   | 6 nodes, 128 MiB cut | 308 | 240 to 271 | 800 VUs a pod were not enough for a push that waits about a second; 1,600 are |
-  | 6 nodes, the IdService stampede | 460 | 120 to 190, then falling | pushes waiting for a stream ID (R27) |
+  | 6 nodes, the IdService stampede | 460 | 120 to 190, then falling | pushes waiting for a stream ID (DESIGN.md 5.1) |
   | 6 nodes, stampede fixed | 460 / 615 | 356 / 410 | the volumes: 230 to 246 MB/s of 250 on every node |
   | 12 nodes, leaders spread | 615 | 575 | nothing: 63 to 73% of the volumes, 2 to 3 cores a node, 0.7 s mean latency |
   | 12 nodes | 920 | 582 | the volumes again on the busiest nodes (247, 238, 226 of 250), 2.1 s mean latency |
-  | 12 nodes, records compressed (R28) | 615 | 576 | the generator: 8 pods ask for 614 and 94% went through; volumes at 19 to 25 MB/s of 250, 0.47 s mean |
+  | 12 nodes, records compressed (DESIGN.md 11.2) | 615 | 576 | the generator: 8 pods ask for 614 and 94% went through; volumes at 19 to 25 MB/s of 250, 0.47 s mean |
   | 12 nodes, 12 pods | 920 | 617 to 659 | the object store: SeaweedFS wrote 131 MB/s to the root volume of its machine (gp3, 125 MB/s), and a PUT of 25 MB took 1.2 s; 1.7 s mean, 32% of the iterations dropped |
   | the same, `fast-s3` | 920 | 960 | the generator (2% dropped); PUT 8 ms, 0.24 s mean |
   | the same, 16 pods | 1,230 | 1,220 | nothing: 0 dropped, 0.24 s mean, 3 to 5.6 cores a node, 1.2 a gateway |
@@ -297,7 +382,7 @@ Look at `kubectl get events` for `Evicted` afterwards (the report says what it f
   logs and the store's own rewrites (on 12 nodes, 90 s at 584 MB/s: 3.57 times through the write calls and 3.27 times to the disk, net of
   what was written to files that were removed before the page cache was flushed). A node stops at about 250 MB/s and the busiest reach it
   before the average does: about 410 MB/s on 6 nodes and about 580 on 12. At that rate 5 GB/s of pushes was some 100 volumes of 250 MB/s.
-  The local store now compresses its records (zstd, DESIGN.md R28): the lines of the load test compress 35 times (`xk6-loki` lines are
+  The local store now compresses its records (zstd, DESIGN.md 11.2): the lines of the load test compress 35 times (`xk6-loki` lines are
   very repetitive, much more than a real log), and the same 12 nodes wrote 0.27 times the push rate through the write calls and 0.16
   times to the disk at 1,220 MB/s (0.31 and 0.38 at 576 MB/s, 20 MB/s a node: some of what they write does not grow with the load, 16
   MB/s for the cluster when it is idle). About 0.2 of the push rate is not lines at all (the Raft logs and Badger), and it stays. Real
@@ -321,7 +406,7 @@ Look at `kubectl get events` for `Evicted` afterwards (the report says what it f
   0 of 48,000 in the second run of 30 s, on the same cluster. Run 30 s of load before the one that counts.
 * **Where a node's CPU goes** (30 s profiles at 5.9 GB/s, a node at 6.2 cores and a gateway at 2.7 cores; the nodes and the gateways serve the Go profiler on `:6060`,
   `go tool pprof -top http://localhost:6060/debug/pprof/profile?seconds=30` through a port-forward). A node: `localstore.Append` is 58%. Of that 35% is the measure of the runs
-  (D35, R23: every 256 KiB block of a record is cut into a chunk's encoding, `chunk.EncodedSize` 25%, snappy 9%, on each of the three replicas), 22% encoding the record (zstd 16%) and 11% decoding
+  (DESIGN.md 5.7 and 11.2: every 256 KiB block of a record is cut into a chunk's encoding, `chunk.EncodedSize` 25%, snappy 9%, on each of the three replicas), 22% encoding the record (zstd 16%) and 11% decoding
   records back; the leader's flush is 14% (`chunk.Build` 9%), downloads 10%. `chunk.SortDedup`'s stable sort was 17% before the change that skips entries in order and uses the generic sort: it
   is about 5% now (`slices.symMerge`). A gateway: decoding the push 29% (snappy 11%), the staging object 24% (zstd 14%), and the garbage collector's mark workers 27%, which a larger `GOGC`
   would spend memory on (a gateway holds 1 GiB of the 8 it may have): not tried. Together about 50 core-ms a MB on the nodes and 14 on the gateways.
@@ -339,7 +424,7 @@ Look at `kubectl get events` for `Evicted` afterwards (the report says what it f
   round all the nodes (3 of 32 shards at most for a node in 12; 2 to 3 shards each on 12 nodes in the run above).
 * **A cold cache of stream IDs must not stampede.** Pushes that need a stream the Distributor has no ID for each used to look it up and
   make it, an update of the Raft group of the tenant's one IdService shard, and with thousands of pushes in flight the duplicates
-  queued for seconds while more arrived. The Distributor now keeps one flight for each stream (DESIGN.md R27); its metrics
+  queued for seconds while more arrived. The Distributor now keeps one flight for each stream (DESIGN.md 5.1); its metrics
   (`cowboy_distributor_*` on the gateways' metrics port) show the cache hits, the IdService calls and the stages of a push and of a cut.
   Before: a resolve took 3.8 s, 29 to 45% of the streams missed the cache, 258,000 resolves in a run, 20,000 failed pushes. After: 316 ms,
   0.9%, 307 resolves, none failed.
@@ -348,7 +433,7 @@ Look at `kubectl get events` for `Evicted` afterwards (the report says what it f
   1 MB/s, the six nodes used 19 cores after the 240 MB/s run and 28 cores after the 271 MB/s one (one node at 14), flat for 10 to 20
   minutes and not decaying. The same shows on the local compose cluster, smaller (see below), and a CPU profile of it says what it is: the
   polls of the leaders scan ranges that were emptied by deleting rows, and Badger keeps the tombstones, which a scan from the head has to
-  walk (DESIGN.md R26). `./down.sh` and `./up.sh` get rid of it. The scan of the StagingService's pending index is fixed. What was left on the local cluster after that was Monstera's `EachRange`, whose Badger iterator reads 100 keys past the end of a small range, over the tombstones of the next table; Monstera sets a `Prefix` on that iterator since `b5ebc87`, which Cowboy builds on now: on the local cluster the idle cost after a load was about 30% of a core a node, near the fresh idle (DESIGN.md R26). The image on Docker Hub has both fixes since the build of 2026-12-04, with it the nodes idled at 0.29 cores each (6.8 for 24 nodes) two to four minutes after a 5.9 GB/s run, the gateways and the object store at nothing. The nodes and gateways serve the Go profiler on
+  walk (DESIGN.md 11.3). `./down.sh` and `./up.sh` get rid of it. The scan of the StagingService's pending index is fixed. What was left on the local cluster after that was Monstera's `EachRange`, whose Badger iterator reads 100 keys past the end of a small range, over the tombstones of the next table; Monstera sets a `Prefix` on that iterator since `b5ebc87`, which Cowboy builds on now: on the local cluster the idle cost after a load was about 30% of a core a node, near the fresh idle (DESIGN.md 11.3). The image on Docker Hub has both fixes since the build of 2026-12-04, with it the nodes idled at 0.29 cores each (6.8 for 24 nodes) two to four minutes after a 5.9 GB/s run, the gateways and the object store at nothing. The nodes and gateways serve the Go profiler on
   `--pprof-listen-addr` (off by default; the manifests here and compose have it on: 6060 in a pod, and on ports 6060 to 6063 on compose), and `go tool pprof -top
   http://localhost:6063/debug/pprof/profile?seconds=30` shows it.
 * **The volumes were the first limit** (before the local store compressed its records). With three nodes and three replicas every node stores every line, so a node writes about the
@@ -368,7 +453,7 @@ Look at `kubectl get events` for `Evicted` afterwards (the report says what it f
   pod had provisioned and the others would hold different configs and no shard could elect a leader (the nodes log `no replica ...
   found on this node`). If that happens anyway, `./down.sh` and `./up.sh`.
 * **A node can be restarted, one at a time.** A pod that comes back (an eviction, an out-of-memory kill, a drained machine) replays its
-  Raft log into cores that already hold most of it, and Monstera skips what they hold (DESIGN.md M8). On the Docker cluster a node
+  Raft log into cores that already hold most of it, and Monstera skips what they hold (DESIGN.md 9.8). On the Docker cluster a node
   restarted, and a node killed with SIGKILL while 200 pushes a second were going in, came back with no worker errors and every line
   pushed during the kill was read back exactly once; it has not been tried in Kubernetes yet. A node needs about half a minute to serve
   again, and a shard with two of its three replicas on nodes that are down is without a quorum, so drain one machine at a time and do not run the nodes on spot

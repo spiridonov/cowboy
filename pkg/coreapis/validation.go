@@ -234,6 +234,13 @@ func (v *CowboyIngesterValidatingCore) AdvanceStreams(req *AdvanceStreamsRequest
 	return v.core.AdvanceStreams(req, log)
 }
 
+func (v *CowboyIngesterValidatingCore) SetStreamShards(req *SetStreamShardsRequest, log *slog.Logger) (*SetStreamShardsResponse, error) {
+	if err := req.Payload.Validate(); err != nil {
+		return &SetStreamShardsResponse{ApplicationError: mrpc.NewError(mrpc.InvalidRequest, err.Error())}, nil
+	}
+	return v.core.SetStreamShards(req, log)
+}
+
 type CowboyIndexerValidatingCore struct {
 	core CowboyIndexerCoreApi
 }

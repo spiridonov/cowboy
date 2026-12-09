@@ -35,13 +35,19 @@ make lint                     # run go vet, staticcheck, govulncheck
   slices, their `adopted_at`, the core's clock (`ListSlices.Clock`) and the per-stream progress the core holds, never on
   `time.Now()` or on what a replica happened to see when. A run starts at a stream's first unflushed record and ends `FlushMaxAge`
   later, at the end of its 12 h window, or when the chunk it makes is `ChunkTargetBytes` (compressed, measured by the local store
-  from the lines). A timer may only schedule a look. See DESIGN.md D27, D32 and D35.
-- The Ingester worker has two parts (DESIGN.md D9), each a Monstera shard worker of the Ingester core (`ReplicaWorkers`). What every replica
+  from the lines). A timer may only schedule a look. See DESIGN.md 5.5 and 5.7.
+- The Ingester worker has two parts (DESIGN.md 5.5), each a Monstera shard worker of the Ingester core (`ReplicaWorkers`). What every replica
   needs, the download into the local store and the recent reads, is `RunReplica`: it runs on every replica (`IngesterReplicaWorker`,
   `OnEveryReplica`), reads the replica's own core and must never write (Monstera refuses it). What is done once per shard, the poll, the
   tick, the flush, the reports and the GC, is `RunLeader` (`IngesterLeaderWorker`), which runs on the replica that leads the shard and
   stops when it stops leading. Everything `RunLeader` sends must be idempotent or conditional, and a loop must not wait for a call that
   ignores its context for more than the stop grace.
+- Every update must be bounded: one update is one Badger transaction (about 104,000 entries or 10 MB), "Txn is too big to fit into one request" is
+  an error of a core, and Monstera stops the node on it and every replica again on replay. Work that a request decides is capped by its validator
+  (`corepb.Max*`, with the callers cutting their requests to it); work that the state decides (a purge, a deletion, an eviction, anything that loops over
+  the rows it finds) is cut by the core at a bound and the response says how much it did, so that the worker asks again while a call did the most.
+  A new update gets a test at its worst case on a store with cut limits (`pkg/internal/txnlimit`, see the `txnbound_test.go` of each core), and the bound
+  goes in the tables of DESIGN.md 5 (see DESIGN.md 7.3).
 - Core state lives in `honey` tables on Badger, under the replica prefix. Row types are protobuf messages in
   `pkg/corepb`; do not hand-write encoders.
 - A core holds its store as a `honey.AppliedStore`. An update opens its one write transaction with `c.badgerStore.Update(req.Index)`

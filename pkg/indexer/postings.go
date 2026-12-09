@@ -126,11 +126,46 @@ func (t *postingsTable) Clear(badgerStore *store.BadgerStore) error {
 	return nil
 }
 
-// Merge adds the postings of a batch to the rows of a unit. Rows are written in key
-// order, so the sequence of writes does not depend on map iteration order.
-func (t *postingsTable) Merge(txn *store.Txn, unit []byte, batch *postingsBatch) error {
-	if err := mergeBitmap(txn, t.all, unit, batch.all); err != nil {
-		return err
+// postingRow is a posting row that a merge is about to write: the table it is in, its key and the bitmap in its stored form.
+type postingRow struct {
+	table *honey.BinaryTable[*corepb.Bitmap, corepb.Bitmap]
+	key   []byte
+	data  []byte
+}
+
+// cost is what writing the row takes of a transaction, in bytes (see corepb.Write).
+func (r postingRow) cost() int {
+	return corepb.Write(len(r.table.TableId())+len(r.key), len(r.data)+4)
+}
+
+// mergePlan is the rows that a merge writes, in the order it writes them, merged with what the rows hold now.
+type mergePlan struct {
+	rows []postingRow
+}
+
+// cost is how many entries and bytes the plan writes.
+func (p *mergePlan) cost() (entries, bytes int) {
+	for _, r := range p.rows {
+		bytes += r.cost()
+	}
+	return len(p.rows), bytes
+}
+
+// plan reads the rows that a batch touches and makes the rows that a merge would write, without writing any. Rows are in key
+// order, so the sequence of writes does not depend on map iteration order. A bitmap that a batch adds streams to is as large as the unit
+// makes it, and a request that touches many of them writes many megabytes: what the plan costs is what decides whether the update may go on.
+func (t *postingsTable) plan(txn *store.Txn, unit []byte, batch *postingsBatch) (*mergePlan, error) {
+	p := &mergePlan{}
+	add := func(table *honey.BinaryTable[*corepb.Bitmap, corepb.Bitmap], key []byte, bitmap *roaring.Bitmap) error {
+		data, err := mergedBitmap(txn, table, key, bitmap)
+		if err != nil {
+			return err
+		}
+		p.rows = append(p.rows, postingRow{table: table, key: key, data: data})
+		return nil
+	}
+	if err := add(t.all, unit, batch.all); err != nil {
+		return nil, err
 	}
 
 	names := make([]string, 0, len(batch.names))
@@ -139,8 +174,8 @@ func (t *postingsTable) Merge(txn *store.Txn, unit []byte, batch *postingsBatch)
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		if err := mergeBitmap(txn, t.names, t.namesKey(unit, name), batch.names[name]); err != nil {
-			return err
+		if err := add(t.names, t.namesKey(unit, name), batch.names[name]); err != nil {
+			return nil, err
 		}
 	}
 
@@ -155,25 +190,40 @@ func (t *postingsTable) Merge(txn *store.Txn, unit []byte, batch *postingsBatch)
 		return keys[i].value < keys[j].value
 	})
 	for _, k := range keys {
-		if err := mergeBitmap(txn, t.values, t.valuesKey(unit, k.name, k.value), batch.values[k]); err != nil {
+		if err := add(t.values, t.valuesKey(unit, k.name, k.value), batch.values[k]); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
+// write stores the rows of a plan.
+func (t *postingsTable) write(txn *store.Txn, p *mergePlan) error {
+	for _, r := range p.rows {
+		if err := r.table.Set(txn, r.key, &corepb.Bitmap{Data: r.data}); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// mergeBitmap ORs add into the bitmap stored under key, creating it if needed.
-func mergeBitmap(txn *store.Txn, table *honey.BinaryTable[*corepb.Bitmap, corepb.Bitmap], key []byte, add *roaring.Bitmap) error {
+// Merge adds the postings of a batch to the rows of a unit.
+func (t *postingsTable) Merge(txn *store.Txn, unit []byte, batch *postingsBatch) error {
+	p, err := t.plan(txn, unit, batch)
+	if err != nil {
+		return err
+	}
+	return t.write(txn, p)
+}
+
+// mergedBitmap is the bitmap stored under key, with add or-ed into it, in its stored form. A missing row is an empty bitmap.
+func mergedBitmap(txn *store.Txn, table *honey.BinaryTable[*corepb.Bitmap, corepb.Bitmap], key []byte, add *roaring.Bitmap) ([]byte, error) {
 	merged, err := getBitmap(txn, table, key)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	merged.Or(add)
-	data, err := encodeBitmap(merged)
-	if err != nil {
-		return err
-	}
-	return table.Set(txn, key, &corepb.Bitmap{Data: data})
+	return encodeBitmap(merged)
 }
 
 // getBitmap reads the bitmap stored under key. A missing row is an empty bitmap.

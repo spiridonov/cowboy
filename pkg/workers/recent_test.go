@@ -20,7 +20,7 @@ import (
 func pages(t *testing.T, w *IngesterWorker, req *corepb.QueryRecentRequest) []*corepb.QueryRecentResponse {
 	t.Helper()
 	var out []*corepb.QueryRecentResponse
-	req = &corepb.QueryRecentRequest{Tenant: req.Tenant, Matchers: req.Matchers, StartNs: req.StartNs, EndNs: req.EndNs, MaxBytes: req.MaxBytes}
+	req = &corepb.QueryRecentRequest{Tenant: req.Tenant, Matchers: req.Matchers, StartNs: req.StartNs, EndNs: req.EndNs, MaxBytes: req.MaxBytes, MinId: req.MinId, MaxId: req.MaxId}
 	for len(out) < 10_000 {
 		resp, err := w.QueryRecent(context.Background(), req)
 		require.NoError(t, err)
@@ -309,4 +309,32 @@ func TestAReplicaThatLacksASliceOfARunDoesNotCloseItEvenWhenTheClockIsPastIt(t *
 	require.Equal(t, map[string][]string{`{app="a"}`: {fmt.Sprintf("%d:first", ts(0)), fmt.Sprintf("%d:second", ts(1))}}, lineSet(r.stored("t", anyApp, 0, 1<<62)))
 	chunks, _ = r.bucket.List(ctx, "chunks/")
 	require.Len(t, chunks, 1, "the lines of both slices are one chunk")
+}
+
+// A shard of Loki's query frontend is a range of stream IDs, and a recent read gives the streams of the range only, whatever the size of its pages.
+func TestRecentReadInARangeOfStreamIDs(t *testing.T) {
+	r := newRig(t, 1, nil)
+	manyLines(r, 12, 20)
+	r.syncAll()
+	w := r.workers[0]
+	all := []*corepb.Matcher{{Name: "app", Type: corepb.MatchType_MATCH_TYPE_REGEXP, Value: ".+"}}
+	idsOf := func(minID, maxID uint64, maxBytes int32) []uint64 {
+		var ids []uint64
+		for _, p := range pages(t, w, &corepb.QueryRecentRequest{Tenant: "t", Matchers: all, StartNs: 0, EndNs: 1 << 62, MinId: minID, MaxId: maxID, MaxBytes: maxBytes}) {
+			for _, rs := range p.Streams {
+				if len(ids) == 0 || ids[len(ids)-1] != rs.Id { // a page can end inside a stream, which goes on in the next
+					ids = append(ids, rs.Id)
+				}
+			}
+		}
+		return ids
+	}
+	every := idsOf(0, 0, 0)
+	require.Len(t, every, 12)
+	lo, hi := every[3], every[8]
+	for _, maxBytes := range []int32{1, 500, 0} {
+		require.Equal(t, every[3:9], idsOf(lo, hi, maxBytes), "the streams from lo to hi, both included (pages of %d bytes)", maxBytes)
+	}
+	require.Equal(t, every[:1], idsOf(0, every[0], 0), "a range from zero is a range")
+	require.Empty(t, idsOf(every[11]+1, ^uint64(0), 0))
 }

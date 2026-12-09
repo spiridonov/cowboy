@@ -1,4 +1,4 @@
-package querier
+package lokiquery
 
 import (
 	"context"
@@ -14,9 +14,11 @@ import (
 	"github.com/spiridonov/cowboy/pkg/workers"
 )
 
-// Recent is a source of unflushed data.
-type Recent interface {
-	Query(ctx context.Context, tenant string, ms []*corepb.Matcher, startNs, endNs int64) ([]workers.StreamResult, error)
+// RecentSource is a source of the lines that are not in chunks yet: the Ingesters.
+type RecentSource interface {
+	// Query returns the lines of the streams that match, in [startNs, endNs), every page of every shard. A stream is asked for only if its ID is in
+	// [minID, maxID]; both zero means every stream.
+	Query(ctx context.Context, tenant string, ms []*corepb.Matcher, startNs, endNs int64, minID, maxID uint64) ([]workers.StreamResult, error)
 }
 
 // ingesterRecent reads the unflushed lines from the Ingesters. Every replica of a shard keeps its own copy of the lines the shard
@@ -29,13 +31,13 @@ type ingesterRecent struct {
 }
 
 // NewRecent returns the recent-read source that asks every Ingester shard of the layout.
-func NewRecent(ing coreapis.IngesterClientApi, layout topology.Layout) Recent {
+func NewRecent(ing coreapis.IngesterClientApi, layout topology.Layout) RecentSource {
 	return &ingesterRecent{ing: ing, layout: layout}
 }
 
 // Query asks every shard, in parallel, for the lines that match. A shard that cannot answer fails the read: a result that is
 // silently missing a shard's recent lines would look complete.
-func (r *ingesterRecent) Query(ctx context.Context, tenant string, ms []*corepb.Matcher, startNs, endNs int64) ([]workers.StreamResult, error) {
+func (r *ingesterRecent) Query(ctx context.Context, tenant string, ms []*corepb.Matcher, startNs, endNs int64, minID, maxID uint64) ([]workers.StreamResult, error) {
 	shards, err := r.layout.Shards()
 	if err != nil {
 		return nil, fmt.Errorf("ingester layout: %w", err)
@@ -47,7 +49,7 @@ func (r *ingesterRecent) Query(ctx context.Context, tenant string, ms []*corepb.
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i], errs[i] = r.queryShard(ctx, sh.ID, tenant, ms, startNs, endNs)
+			results[i], errs[i] = r.queryShard(ctx, sh.ID, tenant, ms, startNs, endNs, minID, maxID)
 		}()
 	}
 	wg.Wait()
@@ -62,10 +64,10 @@ func (r *ingesterRecent) Query(ctx context.Context, tenant string, ms []*corepb.
 }
 
 // queryShard reads every page of one shard and joins the pages of a stream.
-func (r *ingesterRecent) queryShard(ctx context.Context, shardID, tenant string, ms []*corepb.Matcher, startNs, endNs int64) ([]workers.StreamResult, error) {
+func (r *ingesterRecent) queryShard(ctx context.Context, shardID, tenant string, ms []*corepb.Matcher, startNs, endNs int64, minID, maxID uint64) ([]workers.StreamResult, error) {
 	byID := map[uint64]*workers.StreamResult{}
 	var order []uint64
-	req := &corepb.QueryRecentRequest{Tenant: tenant, Matchers: ms, StartNs: startNs, EndNs: endNs}
+	req := &corepb.QueryRecentRequest{Tenant: tenant, Matchers: ms, StartNs: startNs, EndNs: endNs, MinId: minID, MaxId: maxID}
 	for {
 		resp, err := r.ing.QueryRecent(ctx, req, shardID)
 		if err != nil {

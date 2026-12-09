@@ -10,7 +10,7 @@ import (
 // functions in pkg/sharding and put it in the request, so the routing logic lives in
 // one place. Monstera routes the request to the shard whose range contains it.
 
-// ---- IdService: sharded by tenant partition (DESIGN.md 5.3, D28). A request that names one partition of one tenant is routed by the hash of the
+// ---- IdService: sharded by tenant partition (DESIGN.md 5.3). A request that names one partition of one tenant is routed by the hash of the
 // two (sharding.ByPartition), a point in the keyspace, so a split of a physical shard divides no partition. TouchStreams and EvictStreams name
 // their shard (monstera.yaml: sharded false): a Distributor groups its reports by the shard that holds each stream's partition, and the collector
 // walks the shards.

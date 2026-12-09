@@ -35,6 +35,10 @@
 //   SIGMA         spread of the rates of a tenant's streams (lognormal)    2
 //   RAMP_SECONDS  seconds over which the rate of the load grows from a tenth to all of it, at its start, as the traffic of a gateway that was just
 //                 started does (its cache of streams is empty and fills as the streams are seen)    0
+//   RUNGS         a ladder instead of one rate: fractions of the rate that MBPS gives, each with how long it is held, as "0.36:25m,0.6:15m,1:20m"
+//                 (DURATION is then the sum of them, and RAMP_SECONDS only the climb to the first rung): to find the rate that a cluster takes in
+//                 one run, with a pace check at each step (tools/dev/k8s/pace-report.py)    (none)
+//   RUNG_RAMP     seconds in which the rate climbs from a rung to the next    120
 //   SEED          the seed of every random choice: the same seed makes the same streams and lines    1
 import http from 'k6/http';
 import { check, fail } from 'k6';
@@ -53,6 +57,12 @@ const vus = int('VUS', 400);
 const duration = text('DURATION', '1m');
 const seedRate = int('SEED_RATE', 40);
 const ramp = int('RAMP_SECONDS', 0);
+const rungs = text('RUNGS', '').split(',').filter((x) => x !== '').map((x) => {
+  const [frac, hold] = x.split(':');
+  if (!(parseFloat(frac) > 0) || !hold) fail(`RUNGS: "${x}" is not fraction:duration`);
+  return { frac: parseFloat(frac), hold };
+});
+const rungRamp = int('RUNG_RAMP', 120);
 
 const gen = cowboy.open({
   seed: int('SEED', 1),
@@ -79,7 +89,16 @@ if (seedRate > 0) {
 }
 if (rate > 0) {
   const startTime = `${seedRate > 0 ? seedSeconds + 15 : 0}s`;
-  if (ramp > 0) {
+  if (rungs.length > 0) {
+    // a tenth of the first rung, a climb to it, and for each rung its hold and the climb to the next
+    const at = (r) => Math.max(1, Math.round(rate * r.frac));
+    const stages = [];
+    rungs.forEach((r, i) => {
+      stages.push({ duration: `${i === 0 ? Math.max(ramp, rungRamp) : rungRamp}s`, target: at(r) });
+      stages.push({ duration: r.hold, target: at(r) });
+    });
+    scenarios.write = { executor: 'ramping-arrival-rate', exec: 'push', startRate: Math.max(1, Math.round(at(rungs[0]) / 10)), timeUnit: '1s', startTime, preAllocatedVUs: vus, maxVUs: vus, stages };
+  } else if (ramp > 0) {
     // a tenth of the rate, then a quarter, a half and all of it, a third of the ramp each, and the duration at all of it
     const third = `${Math.ceil(ramp / 3)}s`;
     scenarios.write = {

@@ -30,6 +30,7 @@ import (
 
 	"github.com/spiridonov/cowboy/pkg/coreapis"
 	"github.com/spiridonov/cowboy/pkg/corepb"
+	"github.com/spiridonov/cowboy/pkg/internal/boundedrestore"
 	"github.com/spiridonov/cowboy/pkg/sharding"
 	"github.com/spiridonov/cowboy/pkg/staging"
 )
@@ -84,7 +85,7 @@ func NewCore(badgerStore *store.BadgerStore, replicaPrefix []byte, shardLowerBou
 }
 
 // AppliedIndex returns the Raft log index of the last update this core committed, which Monstera reads when
-// the replica starts, to skip the entries that Raft replays into a core that already holds them (DESIGN.md M8).
+// the replica starts, to skip the entries that Raft replays into a core that already holds them (DESIGN.md 9.8).
 // The index is written by the same Badger transaction as the update's rows (honey.AppliedStore), so it is exact.
 func (c *Core) AppliedIndex() (uint64, error) {
 	return c.badgerStore.AppliedIndex()
@@ -124,10 +125,15 @@ func (c *Core) Snapshot() monstera.ApplicationCoreSnapshot {
 // anything. The pending index is
 // rebuilt as the marks are inserted. A snapshot that contradicts itself is refused: see
 // verifyRestored for what it checks once everything is in.
+// The rows are inserted in transactions that fit the store, however much each object takes (boundedrestore).
 func (c *Core) Restore(readers ...io.ReadCloser) error {
-	err := honey.RestoreSnapshot(c.badgerStore.Store(), c.snapshotSections(),
+	sections, restorer := boundedrestore.Wrap(c.badgerStore.Store(), c.snapshotSections())
+	err := honey.RestoreSnapshot(c.badgerStore.Store(), sections,
 		honey.ShardRange{Lower: c.shardLowerBound, Upper: c.shardUpperBound}, readers...)
 	if err != nil {
+		return err
+	}
+	if err := restorer.Flush(); err != nil {
 		return err
 	}
 	return c.verifyRestored()

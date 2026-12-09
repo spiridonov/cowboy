@@ -79,7 +79,7 @@ func (nr *nodeRunner) start(transport transport.DataPlane, useGrpc bool, cfg cow
 	}
 
 	monsteraNodeConfig := monstera.DefaultMonsteraNodeConfig
-	monsteraNodeConfig.UseInMemoryRaftStore = true
+	monsteraNodeConfig.RaftStore = monstera.RaftStoreInMemory
 
 	monsteraNode, err := monstera.NewNode(nr.dataDir, cfg.ApplicationDescriptors(nr.store), monsteraNodeConfig, transport)
 	if err != nil {

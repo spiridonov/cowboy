@@ -14,8 +14,8 @@ import (
 //	stored := seq(u64, big endian) record
 //
 // The records of a stream are kept one after another, in the order of their slices, in the blocks of the segments (segment.go); a record is
-// never changed once it is stored. The body is compressed with snappy, the compression of the chunk the lines go into, so what a record
-// takes is about what its lines will take in a chunk: the cost of a record is the bytes of its body, and a run closes when its records
+// never changed once it is stored. The body is compressed with zstd (package record), so what a record
+// takes is about what its lines will take in a chunk, which is snappy: the cost of a record is the bytes of its body, and a run closes when its records
 // cost as much as a chunk should be (the package comment).
 var errShort = errors.New("localstore: short record")
 
@@ -23,6 +23,7 @@ var errShort = errors.New("localstore: short record")
 const (
 	formPlain  = rcd.FormPlain
 	formSnappy = rcd.FormSnappy
+	formZstd   = rcd.FormZstd
 	formMeta   = rcd.FormMeta
 )
 

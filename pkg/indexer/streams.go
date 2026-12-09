@@ -116,7 +116,7 @@ func (t *streamsTable) RestoreEntity(txn *store.Txn, key []byte, value []byte, b
 	} else if other != 0 && other != ordinal {
 		return false, fmt.Errorf("indexer restore: streams %d and %d of a unit have the same ID %d", other, ordinal, stream.Id)
 	}
-	return true, t.Add(txn, unit, []*newStream{{ordinal: ordinal, id: stream.Id, labels: stream.Labels, parsed: parsed}})
+	return true, t.Add(txn, unit, []*newStream{{ordinal: ordinal, id: stream.Id, labels: stream.Labels, parsed: parsed}}, nil)
 }
 
 // Get returns the stream with this ordinal, or store.ErrNotFound.
@@ -137,11 +137,33 @@ func (t *streamsTable) LookupID(txn *store.Txn, unit []byte, id uint64) (uint32,
 	return ordinal, nil
 }
 
+// errTooBig is the answer of a write that would take more of a transaction than the budget of its update has left.
+var errTooBig = errors.New("indexer: the update would write more than a transaction takes")
+
 // Add inserts new streams with their ordinals into a unit and updates the ID index and
 // the postings. It is the only write path of the table: both an update and a restore go
-// through it. It does not assign ordinals or touch the unit's metadata.
-func (t *streamsTable) Add(txn *store.Txn, unit []byte, streams []*newStream) error {
+// through it. It does not assign ordinals or touch the unit's metadata. An update passes the budget it has left, and Add adds up
+// what it is about to write, the postings that it rewrites included, before it writes anything: if that is more than the budget it
+// writes nothing and returns errTooBig. A restore passes none: it commits as it goes (honey's restore chunks) and writes as much
+// as it must.
+func (t *streamsTable) Add(txn *store.Txn, unit []byte, streams []*newStream, budget *corepb.Budget) error {
 	batch := newPostingsBatch()
+	entries, bytes := 0, 0
+	for _, s := range streams {
+		batch.add(s.ordinal, s.parsed)
+		entries += 2
+		bytes += corepb.Write(len(t.table.TableId())+len(unit)+4, len(s.labels)+16) + corepb.Write(len(t.idIndex.TableId())+len(unit)+8, 8)
+	}
+	plan, err := t.postings.plan(txn, unit, batch)
+	if err != nil {
+		return err
+	}
+	if budget != nil {
+		e, b := plan.cost()
+		if !budget.Take(entries+e, bytes+b) {
+			return errTooBig
+		}
+	}
 	for _, s := range streams {
 		row := &corepb.IndexedStream{Id: s.id, Labels: s.labels}
 		if err := t.table.Set(txn, t.tablePK(unit, s.ordinal), row); err != nil {
@@ -150,9 +172,8 @@ func (t *streamsTable) Add(txn *store.Txn, unit []byte, streams []*newStream) er
 		if err := t.idIndex.Set(txn, t.idIndexPK(unit, s.id), s.ordinal); err != nil {
 			return err
 		}
-		batch.add(s.ordinal, s.parsed)
 	}
-	return t.postings.Merge(txn, unit, batch)
+	return t.postings.write(txn, plan)
 }
 
 func (t *streamsTable) tablePK(unit []byte, ordinal uint32) []byte {

@@ -18,7 +18,7 @@ import (
 )
 
 // WorkerClients are what a replica worker calls: the four applications and the layout of the StagingService, which the worker
-// walks to poll and to report (DESIGN.md D30).
+// walks to poll and to report (DESIGN.md 5.4).
 type WorkerClients struct {
 	IdService     coreapis.IdServiceClientApi
 	Staging       coreapis.StagingServiceClientApi
@@ -51,7 +51,7 @@ const (
 // shard downloads the shard's slices into a local store of its own, so any replica can answer a recent read (the
 // core's QueryRecent method): that is the shard worker of the core that runs on every replica (IngesterReplicaWorker). The poll, the
 // tick, the flush, the reports and the GC belong to the shard leader only (DESIGN.md, 5.5): they are the one that runs on the leader
-// (IngesterLeaderWorker), for as long as it leads. Monstera starts both (M2). A worker needs the clients of the four applications,
+// (IngesterLeaderWorker), for as long as it leads. Monstera starts both (DESIGN.md 9.2). A worker needs the clients of the four applications,
 // which exist only once the cluster is up, so a replica is registered when its core is built and gets its worker at Bind, and the shard
 // workers wait for it and for Start. A worker lives and dies with its core: the core closes it.
 type ReplicaWorkers struct {
@@ -85,13 +85,13 @@ func (r *replica) QueryRecent(ctx context.Context, req *corepb.QueryRecentReques
 	return w.QueryRecent(ctx, req)
 }
 
-// leaderWorker builds the shard worker of the replica's core, for Monstera to run while the replica leads its shard (M2). It runs the
+// leaderWorker builds the shard worker of the replica's core, for Monstera to run while the replica leads its shard (DESIGN.md 9.2). It runs the
 // leader's parts of the replica's worker, once the worker is bound to the clients and the host is started.
 func (r *replica) leaderWorker(env *coreapis.CowboyIngesterWorkerEnv) monstera.ShardWorker {
 	return &leaderRun{r: r, env: env}
 }
 
-// replicaWorker builds the shard worker of the replica's core that Monstera runs on every replica (M2), the leader's included, once the
+// replicaWorker builds the shard worker of the replica's core that Monstera runs on every replica (DESIGN.md 9.2), the leader's included, once the
 // replica has caught up. It runs the replica's part of the replica's worker, which reads the replica's own core, and changes nothing.
 func (r *replica) replicaWorker(env *coreapis.CowboyIngesterWorkerEnv) monstera.ShardWorker {
 	return &replicaRun{r: r, env: env}

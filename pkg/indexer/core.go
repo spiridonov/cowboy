@@ -31,6 +31,7 @@ import (
 	"github.com/spiridonov/cowboy/pkg/coreapis"
 	"github.com/spiridonov/cowboy/pkg/corepb"
 	"github.com/spiridonov/cowboy/pkg/ids"
+	"github.com/spiridonov/cowboy/pkg/internal/boundedrestore"
 )
 
 // Core implements the per-shard Indexer state machine on top of a Badger store. It owns
@@ -72,7 +73,7 @@ func NewCore(badgerStore *store.BadgerStore, replicaPrefix []byte, shardLowerBou
 }
 
 // AppliedIndex returns the Raft log index of the last update this core committed, which Monstera reads when
-// the replica starts, to skip the entries that Raft replays into a core that already holds them (DESIGN.md M8).
+// the replica starts, to skip the entries that Raft replays into a core that already holds them (DESIGN.md 9.8).
 // The index is written by the same Badger transaction as the update's rows (honey.AppliedStore), so it is exact.
 func (c *Core) AppliedIndex() (uint64, error) {
 	return c.badgerStore.AppliedIndex()
@@ -108,9 +109,15 @@ func (c *Core) Snapshot() monstera.ApplicationCoreSnapshot {
 // streams that belong to this core's shard bounds, inserting them through the tables' own
 // write paths (which rebuild the ID index, the postings and all other derived rows
 // under this core's prefix). A unit is owned iff its shard key is within the bounds.
+//
+// The entities are inserted in transactions that fit the store, however much each of them takes (boundedrestore).
 func (c *Core) Restore(readers ...io.ReadCloser) error {
-	return honey.RestoreSnapshot(c.badgerStore.Store(), c.snapshotSections(),
-		honey.ShardRange{Lower: c.shardLowerBound, Upper: c.shardUpperBound}, readers...)
+	sections, restorer := boundedrestore.Wrap(c.badgerStore.Store(), c.snapshotSections())
+	if err := honey.RestoreSnapshot(c.badgerStore.Store(), sections,
+		honey.ShardRange{Lower: c.shardLowerBound, Upper: c.shardUpperBound}, readers...); err != nil {
+		return err
+	}
+	return restorer.Flush()
 }
 
 // checkUnit validates the unit of a request: it must be present and its shard key must
@@ -148,7 +155,10 @@ func (c *Core) AddStreams(req *coreapis.AddStreamsRequest, log *slog.Logger) (*c
 	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
-	added, err := c.addStreams(txn, p.Unit, p.Streams, parsed)
+	added, err := c.addStreams(txn, p.Unit, p.Streams, parsed, corepb.NewBudget())
+	if errors.Is(err, errTooBig) {
+		return &coreapis.AddStreamsResponse{ApplicationError: tooBig()}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -174,9 +184,17 @@ func parseStreamDefs(streams []*corepb.StreamDef) ([][]ids.Label, *mrpc.Error) {
 	return parsed, nil
 }
 
+// tooBig is the application error of an update whose request, applied to the state it meets, would write more than the budget of an update
+// (corepb.UpdateBudgetEntries and UpdateBudgetBytes: an update is one transaction of the store, and the bitmaps of the postings that a new stream
+// is added to are as large as the unit makes them). Nothing was changed; the caller sends the request in two parts.
+func tooBig() *mrpc.Error {
+	return mrpc.NewErrorWithContext(mrpc.InvalidRequest, "the update would write more than a transaction of the store takes: send it in two parts",
+		map[string]string{"reason": corepb.ReasonTooBig})
+}
+
 // addStreams makes the unit know the streams, in txn, creating the unit on first use, and says how many were new (AddStreams). The labels are
-// parsed.
-func (c *Core) addStreams(txn *store.Txn, ref *corepb.UnitRef, streams []*corepb.StreamDef, parsed [][]ids.Label) (int, error) {
+// parsed. It charges what it writes to the budget, and returns errTooBig, having written nothing of its own, if that does not fit.
+func (c *Core) addStreams(txn *store.Txn, ref *corepb.UnitRef, streams []*corepb.StreamDef, parsed [][]ids.Label, budget *corepb.Budget) (int, error) {
 	unit := unitID(ref)
 	meta, err := c.units.Get(txn, unit)
 	created := false
@@ -211,14 +229,20 @@ func (c *Core) addStreams(txn *store.Txn, ref *corepb.UnitRef, streams []*corepb
 		next++
 	}
 
+	if len(fresh) > 0 {
+		// the streams first: they are charged before anything is written, the unit's row after them, which is small
+		if !budget.Take(1, corepb.Write(len(c.units.table.TableId())+len(unit), 32)) {
+			return 0, errTooBig
+		}
+		if err := c.streams.Add(txn, unit, fresh, budget); err != nil {
+			return 0, err
+		}
+	} else if created && !budget.Take(1, corepb.Write(len(c.units.table.TableId())+len(unit), 32)) {
+		return 0, errTooBig
+	}
 	if created || len(fresh) > 0 {
 		meta.NextOrdinal = next
 		if err := c.units.Set(txn, unit, meta); err != nil {
-			return 0, err
-		}
-	}
-	if len(fresh) > 0 {
-		if err := c.streams.Add(txn, unit, fresh); err != nil {
 			return 0, err
 		}
 	}
@@ -295,7 +319,10 @@ func (c *Core) AddChunks(req *coreapis.AddChunksRequest, log *slog.Logger) (*cor
 	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
-	added, appErr, err := c.addChunks(txn, p.Unit, p.Streams)
+	added, appErr, err := c.addChunks(txn, p.Unit, p.Streams, corepb.NewBudget())
+	if errors.Is(err, errTooBig) {
+		return &coreapis.AddChunksResponse{ApplicationError: tooBig()}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -322,8 +349,9 @@ func checkChunks(streams []*corepb.StreamChunks) *mrpc.Error {
 }
 
 // addChunks registers the chunks of the streams in txn and says how many were new (AddChunks). A stream the unit does not know, or a unit
-// that does not exist, is an application error, and nothing is to be committed.
-func (c *Core) addChunks(txn *store.Txn, ref *corepb.UnitRef, streams []*corepb.StreamChunks) (int32, *mrpc.Error, error) {
+// that does not exist, is an application error, and nothing is to be committed. Each chunk is charged to the budget before it is written, and
+// errTooBig is returned when one does not fit.
+func (c *Core) addChunks(txn *store.Txn, ref *corepb.UnitRef, streams []*corepb.StreamChunks, budget *corepb.Budget) (int32, *mrpc.Error, error) {
 	unit := unitID(ref)
 	if _, err := c.units.Get(txn, unit); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -362,6 +390,9 @@ func (c *Core) addChunks(txn *store.Txn, ref *corepb.UnitRef, streams []*corepb.
 			if exists {
 				continue
 			}
+			if !budget.Take(1, corepb.Write(len(c.chunks.table.TableId())+len(unit)+chunkKeySuffixSize, 24)) {
+				return 0, nil, errTooBig
+			}
 			if err := c.chunks.Add(txn, unit, ordinals[i], chunk); err != nil {
 				return 0, nil, err
 			}
@@ -397,17 +428,24 @@ func (c *Core) AddUnits(req *coreapis.AddUnitsRequest, log *slog.Logger) (*corea
 	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
 
+	budget := corepb.NewBudget() // the whole request is one transaction
 	var streamsAdded, chunksAdded int32
 	for i, u := range p.Units {
 		if len(u.Streams) > 0 {
-			n, err := c.addStreams(txn, u.Unit, u.Streams, parsed[i])
+			n, err := c.addStreams(txn, u.Unit, u.Streams, parsed[i], budget)
+			if errors.Is(err, errTooBig) {
+				return fail(tooBig())
+			}
 			if err != nil {
 				return nil, err
 			}
 			streamsAdded += int32(n)
 		}
 		if len(u.Chunks) > 0 {
-			n, appErr, err := c.addChunks(txn, u.Unit, u.Chunks)
+			n, appErr, err := c.addChunks(txn, u.Unit, u.Chunks, budget)
+			if errors.Is(err, errTooBig) {
+				return fail(tooBig())
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -485,8 +523,22 @@ func (c *Core) SelectChunks(req *coreapis.SelectChunksRequest, log *slog.Logger)
 	count := 0
 	it := matched.Iterator()
 	it.AdvanceIfNeeded(firstOrdinal)
+	bounded := p.MinId != 0 || p.MaxId != 0
 	for it.HasNext() {
 		ordinal := it.Next()
+
+		// the stream's row first when the request names a range of IDs (a shard of Loki's query frontend): a stream outside it is not looked
+		// at for chunks
+		var row *corepb.IndexedStream
+		if bounded {
+			var err error
+			if row, err = c.streams.Get(txn, unit, ordinal); err != nil {
+				return nil, fmt.Errorf("indexer: stream %d of a unit: %w", ordinal, err)
+			}
+			if row.Id < p.MinId || row.Id > p.MaxId {
+				continue
+			}
+		}
 
 		var chunks []*corepb.ChunkRef
 		err := c.chunks.Each(txn, unit, ordinal, p.StartNs, p.EndNs, func(chunk *corepb.ChunkRef) (bool, error) {
@@ -500,9 +552,11 @@ func (c *Core) SelectChunks(req *coreapis.SelectChunksRequest, log *slog.Logger)
 			continue
 		}
 
-		row, err := c.streams.Get(txn, unit, ordinal)
-		if err != nil {
-			return nil, fmt.Errorf("indexer: stream %d of a unit: %w", ordinal, err)
+		if row == nil {
+			var err error
+			if row, err = c.streams.Get(txn, unit, ordinal); err != nil {
+				return nil, fmt.Errorf("indexer: stream %d of a unit: %w", ordinal, err)
+			}
 		}
 		selected = append(selected, &corepb.SelectedStream{Id: row.Id, Labels: row.Labels, Chunks: chunks})
 		count += len(chunks)

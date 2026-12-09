@@ -2,9 +2,14 @@ package cowboy
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -12,10 +17,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/spiridonov/cowboy/pkg/corepb"
 	"github.com/spiridonov/cowboy/pkg/distributor"
 	"github.com/spiridonov/cowboy/pkg/objstore"
-	"github.com/spiridonov/cowboy/pkg/querier"
 	"github.com/spiridonov/cowboy/pkg/workers"
 )
 
@@ -106,18 +109,14 @@ func TestThroughputSketch(t *testing.T) {
 	}
 
 	// recent read of one stream and of a wide selector
-	q := querier.Query{Tenant: "t", Matchers: nil, Start: base, End: base + int64(streams)*1000 + 1000, Limit: 5000}
-	q.Matchers, q.Filters, err = parse(`{app="svc-00042"}`)
-	require.NoError(t, err)
+	const limit = 5000
+	end := base + int64(streams)*1000 + 1000
 	start = time.Now()
-	res, err := sys.Querier.Select(ctx, q)
-	require.NoError(t, err)
-	t.Logf("recent read, 1 stream      : %6.1f ms  (%d lines)", time.Since(start).Seconds()*1000, countLines(res))
-	q.Matchers, _, _ = parse(`{env="prod"}`)
+	n := selectLines(t, sys, "t", `{app="svc-00042"}`, base, end, limit)
+	t.Logf("recent read, 1 stream      : %6.1f ms  (%d lines)", time.Since(start).Seconds()*1000, n)
 	start = time.Now()
-	res, err = sys.Querier.Select(ctx, q)
-	require.NoError(t, err)
-	t.Logf("recent read, all streams   : %6.1f ms  (%d lines, limit %d)", time.Since(start).Seconds()*1000, countLines(res), q.Limit)
+	n = selectLines(t, sys, "t", `{env="prod"}`, base, end, limit)
+	t.Logf("recent read, all streams   : %6.1f ms  (%d lines, limit %d)", time.Since(start).Seconds()*1000, n, limit)
 
 	// flush everything to objects: let the buckets of the runs end on the core's clock first, which is not part of the flush
 	time.Sleep(1100 * time.Millisecond)
@@ -145,27 +144,37 @@ func TestThroughputSketch(t *testing.T) {
 			require.NoError(t, w.ReportSlicesOnce(ctx))
 		}
 	}
-	q.Matchers, _, _ = parse(`{app="svc-00042"}`)
 	start = time.Now()
-	res, err = sys.Querier.Select(ctx, q)
-	require.NoError(t, err)
-	t.Logf("object read, 1 stream      : %6.1f ms  (%d lines)", time.Since(start).Seconds()*1000, countLines(res))
-	q.Matchers, _, _ = parse(`{env="prod"}`)
+	n = selectLines(t, sys, "t", `{app="svc-00042"}`, base, end, limit)
+	t.Logf("object read, 1 stream      : %6.1f ms  (%d lines)", time.Since(start).Seconds()*1000, n)
 	start = time.Now()
-	res, err = sys.Querier.Select(ctx, q)
-	require.NoError(t, err)
-	t.Logf("object read, all streams   : %6.1f ms  (%d lines, limit %d)", time.Since(start).Seconds()*1000, countLines(res), q.Limit)
+	n = selectLines(t, sys, "t", `{env="prod"}`, base, end, limit)
+	t.Logf("object read, all streams   : %6.1f ms  (%d lines, limit %d)", time.Since(start).Seconds()*1000, n, limit)
 
 	runtime.ReadMemStats(&m1)
 	t.Logf("heap after: %.0f MB (before %.0f MB)", float64(m1.HeapAlloc)/1e6, float64(m0.HeapAlloc)/1e6)
 }
 
-func parse(q string) ([]*corepb.Matcher, []querier.LineFilter, error) { return querier.ParseQuery(q) }
-
-func countLines(ss []querier.Stream) int {
+// selectLines runs a log query over [start, end) through the gateway's handler and returns how many lines it answers with.
+func selectLines(t *testing.T, sys *System, tenant, query string, start, end int64, limit int) int {
+	t.Helper()
+	v := url.Values{"query": {query}, "start": {strconv.FormatInt(start, 10)}, "end": {strconv.FormatInt(end, 10)}, "limit": {strconv.Itoa(limit)}}
+	req := httptest.NewRequest(http.MethodGet, "/loki/api/v1/query_range?"+v.Encode(), nil)
+	req.Header.Set("X-Scope-OrgID", tenant)
+	rec := httptest.NewRecorder()
+	sys.Handler.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var out struct {
+		Data struct {
+			Result []struct {
+				Values [][]any `json:"values"`
+			} `json:"result"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
 	n := 0
-	for _, s := range ss {
-		n += len(s.Entries)
+	for _, r := range out.Data.Result {
+		n += len(r.Values)
 	}
 	return n
 }

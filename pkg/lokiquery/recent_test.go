@@ -1,4 +1,4 @@
-package querier
+package lokiquery
 
 import (
 	"context"
@@ -30,7 +30,7 @@ func (f *fakeIngester) QueryRecent(_ context.Context, req *corepb.QueryRecentReq
 	if f.calls == nil {
 		f.calls = map[string][]*corepb.QueryRecentRequest{}
 	}
-	cp := &corepb.QueryRecentRequest{Tenant: req.Tenant, Matchers: req.Matchers, StartNs: req.StartNs, EndNs: req.EndNs, Cursor: req.Cursor, MaxBytes: req.MaxBytes}
+	cp := &corepb.QueryRecentRequest{Tenant: req.Tenant, Matchers: req.Matchers, StartNs: req.StartNs, EndNs: req.EndNs, Cursor: req.Cursor, MaxBytes: req.MaxBytes, MinId: req.MinId, MaxId: req.MaxId}
 	f.calls[shardID] = append(f.calls[shardID], cp)
 	if err := f.errs[shardID]; err != nil {
 		return nil, err
@@ -56,7 +56,7 @@ func TestRecentAsksEveryShardAndJoinsThePages(t *testing.T) {
 		"s3": {{Streams: []*corepb.RecentStream{rs(9, `{a="9"}`, 4)}}},
 	}}
 	ms := []*corepb.Matcher{{Name: "a", Type: corepb.MatchType_MATCH_TYPE_REGEXP, Value: ".+"}}
-	res, err := NewRecent(f, layout3).Query(context.Background(), "t", ms, 10, 20)
+	res, err := NewRecent(f, layout3).Query(context.Background(), "t", ms, 10, 20, 100, 200)
 	require.NoError(t, err)
 
 	byLabels := map[string]int{}
@@ -85,6 +85,8 @@ func TestRecentAsksEveryShardAndJoinsThePages(t *testing.T) {
 			require.EqualValues(t, 10, c.StartNs)
 			require.EqualValues(t, 20, c.EndNs)
 			require.Equal(t, ms, c.Matchers)
+			require.EqualValues(t, 100, c.MinId, "every shard is asked for the range of IDs of the query's shard")
+			require.EqualValues(t, 200, c.MaxId)
 		}
 	}
 }
@@ -95,7 +97,7 @@ func TestRecentFailsIfAShardFails(t *testing.T) {
 		pages: map[string][]*corepb.QueryRecentResponse{"s1": {{}}, "s3": {{}}},
 		errs:  map[string]error{"s2": errors.New("no replica")},
 	}
-	_, err := NewRecent(f, layout3).Query(context.Background(), "t", nil, 0, 1)
+	_, err := NewRecent(f, layout3).Query(context.Background(), "t", nil, 0, 1, 0, 0)
 	require.ErrorContains(t, err, "s2")
 	require.ErrorContains(t, err, "no replica")
 }
@@ -105,6 +107,6 @@ type brokenLayout struct{}
 func (brokenLayout) Shards() ([]topology.Shard, error) { return nil, errors.New("no cluster config") }
 
 func TestRecentFailsIfTheLayoutIsUnknown(t *testing.T) {
-	_, err := NewRecent(&fakeIngester{}, brokenLayout{}).Query(context.Background(), "t", nil, 0, 1)
+	_, err := NewRecent(&fakeIngester{}, brokenLayout{}).Query(context.Background(), "t", nil, 0, 1, 0, 0)
 	require.ErrorContains(t, err, "no cluster config")
 }

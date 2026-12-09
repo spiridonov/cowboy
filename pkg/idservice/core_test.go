@@ -508,20 +508,29 @@ func TestCore_TenantsThatLookAlikeDoNotMix(t *testing.T) {
 func TestCore_LargestBatchesFitInOneTransaction(t *testing.T) {
 	c := newCore(t, Config{})
 	long := strings.Repeat("v", 100)
-	labels := make([]string, corepb.MaxBatch)
+	labels := make([]string, corepb.MaxResolveStreams)
 	for n := range labels {
 		labels[n] = fmt.Sprintf(`{n="%d", pad="%s"}`, n, long)
 	}
 	for _, r := range resolve(t, c, "t", t0, labels...) {
 		require.Equal(t, created, r.Status)
 	}
-	require.Equal(t, corepb.MaxBatch, activeCount(t, c, "t"))
+	require.Equal(t, corepb.MaxResolveStreams, activeCount(t, c, "t"))
 	for _, r := range resolve(t, c, "t", t0+sec, labels...) {
 		require.Equal(t, exists, r.Status, "and a batch of refreshes")
 	}
-	r := evict(t, c, t0+1000*sec, time.Second, corepb.MaxBatch)
-	require.EqualValues(t, corepb.MaxBatch, r.Evicted)
-	require.False(t, r.More)
+	// a call evicts at most MaxEvictLimit, whatever its limit says, and says there is more
+	evicted := 0
+	for calls := 0; ; calls++ {
+		r := evict(t, c, t0+1000*sec, time.Second, corepb.MaxBatch)
+		require.LessOrEqual(t, int(r.Evicted), corepb.MaxEvictLimit)
+		evicted += int(r.Evicted)
+		if !r.More {
+			require.Equal(t, (corepb.MaxResolveStreams+corepb.MaxEvictLimit-1)/corepb.MaxEvictLimit-1, calls, "every call but the last did the most")
+			break
+		}
+	}
+	require.Equal(t, corepb.MaxResolveStreams, evicted)
 	require.Zero(t, rowCount(t, c))
 }
 

@@ -1,0 +1,45 @@
+# five-gbps-realistic-loki-bucket (a flush age of 1 h, Loki's bucket: read the WARNING of five-gbps-loki-bucket first) on twice the nodes and more shards in
+# every core. What the run at 1 h on 78 nodes (DESIGN.md 11.2) showed was that the nodes ran out of memory (12 GiB, no GOMEMLIMIT), that a node that restarted
+# rebuilt 425 GB at its gp3's 250 MB/s (half an hour), and that the 5 Ingester shards and the StagingService shard of one triple of nodes stopped for as long.
+# The volumes cannot be faster (the cluster has no NVMe pool and no gp3 class above 250 MB/s), so the answer here is less on each of them:
+#
+#   * 150 nodes (50 triples of nodes; ./nodes.sh 150) hold the 33 TB of segments of an hour at 5 GB/s as 221 GB each, not 425: a rebuild is half the bytes,
+#     and a node's memory (the streams and the segments of its shards) is about half;
+#   * a shard is applied one update at a time (a core is single-threaded), so more shards make smaller shards and more of them at once on a node: the nodes
+#     used 2.4 of 6 cores at 5 GB/s and the busiest Ingester shard flushed 61 to 97% of the time (DESIGN.md section 8). In config.yaml: INGESTER_SHARDS "256"
+#     (128 before), STAGING_SHARDS "128" (32), INDEXER_SHARDS "64" (16), IDSERVICE_SHARDS "128" (64): 576 shards, 11.5 replicas on a node (9.2 before).
+#     A tenant has 1 to 32 IdService partitions (DESIGN.md 5.3), about 130 for the tenants of the load, so 128 shards is as many as use them.
+#
+# The Ingester shards cost the object store range GETs: every replica of a shard reads its range of every staging object, so a cut of every gateway each
+# interval is (gateways x Ingester shards x 3 / interval) GETs a second: 34 x 128 x 3 / 1 s = 13,000 before, and twice that with 256 shards. S3 gave a new
+# prefix about a third of that before it answered 503, so the cut is every 2 s here (DISTRIBUTOR_FLUSH_INTERVAL "2s", DISTRIBUTOR_FLUSH_BYTES 512 MiB so that
+# the size does not cut first: a gateway takes 147 MB/s at 5 GB/s, 290 MB in 2 s): the GETs stay 13,000 a second, the objects are twice as big and a push
+# waits one second more.
+#
+# What the one run on it did (DESIGN.md section 8, DESIGN.md 11.4 and 11.2; 2026-12-08): 1.8, 3.0 and 4.1 to 4.2 GB/s (the k6 pods ran out of VUs at 3,500 with a push of 3.5 s), no
+# node killed or restarted and no change of leader in 1 h 55 min, memory 3.6 GiB on average at the highest; and at the first wave of runs that end by age S3 refused
+# the chunk PUTs (1,500 to 2,700 a second taken of 8,500) and slowed the Loki cell's calls for 50 minutes (listing p99 4 to 5 s, failures up to 0.56 a second): watch
+# them (README.md, "The bucket of a Loki cell") and scale the nodes and gateways to 0 to stop. The prefix then holds 7.7 million objects and 10 TB
+# (chunks of 640 KB, and the staging objects not yet finalized): `down.sh` takes 1.5 hours to delete them.
+#
+# The nodes ask 4 cores (they used 2.4 on 78 nodes, fewer on 150), 8 GiB of memory (limit 24 GiB and GOMEMLIMIT 18 GiB from components/realistic-flush,
+# untried until this run) and 400 Gi of data volume (221 GB of segments, and the merges).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../five-gbps-realistic-loki-bucket
+patches:
+  - target: {kind: StatefulSet, name: cowboy-node}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/cpu
+        value: "4"
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/memory
+        value: 8Gi
+      - op: test
+        path: /spec/volumeClaimTemplates/0/metadata/name
+        value: data
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 400Gi

@@ -1,0 +1,34 @@
+# five-gbps-density with a flush age of 1 h: the nodes' volumes of components/realistic-flush, and an object store (the SeaweedFS of this
+# directory's base) that holds what 5 GB/s leaves in it by the end of a run of 2.4 hours (staging objects of 1.5 GB/s that wait for the first runs to
+# end, 13 TB, and chunks of 1 GB/s for the 1.4 hours after that, 5 TB; for a flush age of 2 h, 27 TB after 3 hours): 16 volume servers of two
+# 800 Gi volumes (26 TB), with 16 GiB each (the 8 GiB of the earlier runs was OOM-killed during a vacuum). In tools/dev/k8s, as for
+# five-gbps-density, with FLUSH_MAX_AGE "1h" and RUNGS that give the last rung 90 minutes (README.md, "A flush age of 1 h or 2 h"):
+#
+#   OVERLAY=../k8s-overlays/five-gbps-realistic ./up.sh
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../five-gbps-density
+components:
+  - ../components/realistic-flush
+patches:
+  - target: {kind: StatefulSet, name: cowboy-s3-volume}
+    patch: |-
+      - op: test
+        path: /spec/volumeClaimTemplates/0/metadata/name
+        value: d1
+      - op: test
+        path: /spec/volumeClaimTemplates/1/metadata/name
+        value: d2
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 800Gi
+      - op: replace
+        path: /spec/volumeClaimTemplates/1/spec/resources/requests/storage
+        value: 800Gi
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/limits/memory
+        value: 16Gi
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/memory
+        value: 8Gi

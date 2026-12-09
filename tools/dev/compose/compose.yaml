@@ -8,6 +8,8 @@
 #                                                      partition is for. The same on every node and the gateway, which they are
 #   FLUSH_MAX_AGE                                      how long a stream's run lasts; the same on the nodes and the gateway
 #   LOCAL_RETAIN                                       how long a node serves flushed lines from its disk before the chunks answer
+#   STREAM_SHARD_RATE, STREAM_SHARD_BUCKET             split a stream faster than this many bytes of lines a second into shards for each (0 = never), the rate measured in buckets of this length
+#   QUERY_CONFIG                                       the YAML file of the query side of the gateway (Loki's sections: limits_config, query_range, querier); ./query.yaml
 name: cowboy
 
 x-image: &image
@@ -52,7 +54,12 @@ services:
       - --partition-streams=${PARTITION_STREAMS:-100000}
       - --flush-max-age=${FLUSH_MAX_AGE:-10s}
       - --local-retain=${LOCAL_RETAIN:-10s}
+      - --stream-shard-rate=${STREAM_SHARD_RATE:-0}
+      - --stream-shard-bucket=${STREAM_SHARD_BUCKET:-1m}
       - --follower-merge-levels=${FOLLOWER_MERGE_LEVELS:-0}
+      - --raft-store=${RAFT_STORE:-badger-per-node}
+      - --raft-commit-timeout=${RAFT_COMMIT_TIMEOUT:-0}
+      - --raft-leader-lease-timeout=${RAFT_LEADER_LEASE_TIMEOUT:-0}
     depends_on: &after-config
       config:
         condition: service_completed_successfully
@@ -91,7 +98,12 @@ services:
       - --partition-streams=${PARTITION_STREAMS:-100000}
       - --flush-max-age=${FLUSH_MAX_AGE:-10s}
       - --local-retain=${LOCAL_RETAIN:-10s}
+      - --stream-shard-rate=${STREAM_SHARD_RATE:-0}
+      - --stream-shard-bucket=${STREAM_SHARD_BUCKET:-1m}
       - --follower-merge-levels=${FOLLOWER_MERGE_LEVELS:-0}
+      - --raft-store=${RAFT_STORE:-badger-per-node}
+      - --raft-commit-timeout=${RAFT_COMMIT_TIMEOUT:-0}
+      - --raft-leader-lease-timeout=${RAFT_LEADER_LEASE_TIMEOUT:-0}
     depends_on: *after-config
     volumes:
       - node-2-data:/data
@@ -124,7 +136,12 @@ services:
       - --partition-streams=${PARTITION_STREAMS:-100000}
       - --flush-max-age=${FLUSH_MAX_AGE:-10s}
       - --local-retain=${LOCAL_RETAIN:-10s}
+      - --stream-shard-rate=${STREAM_SHARD_RATE:-0}
+      - --stream-shard-bucket=${STREAM_SHARD_BUCKET:-1m}
       - --follower-merge-levels=${FOLLOWER_MERGE_LEVELS:-0}
+      - --raft-store=${RAFT_STORE:-badger-per-node}
+      - --raft-commit-timeout=${RAFT_COMMIT_TIMEOUT:-0}
+      - --raft-leader-lease-timeout=${RAFT_LEADER_LEASE_TIMEOUT:-0}
     depends_on: *after-config
     volumes:
       - node-3-data:/data
@@ -172,11 +189,13 @@ services:
       - --tenant-stream-limit=${TENANT_STREAM_LIMITS:-}
       - --partition-streams=${PARTITION_STREAMS:-100000}
       - --flush-max-age=${FLUSH_MAX_AGE:-10s}
+      - --query-config=/etc/cowboy/query.yaml
     depends_on:
       bootstrap:
         condition: service_completed_successfully
     volumes:
       - objects:/objects
+      - ${QUERY_CONFIG:-./query.yaml}:/etc/cowboy/query.yaml:ro
     ports:
       - "3100:3100" # the Loki HTTP API
       - "2120:2112"

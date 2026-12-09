@@ -21,9 +21,9 @@ data:
 
   # The Distributor, which runs in the gateway: it cuts its buffer into staging objects when the buffer holds DISTRIBUTOR_FLUSH_BYTES (bytes
   # of lines) or is DISTRIBUTOR_FLUSH_INTERVAL old, into DISTRIBUTOR_OBJECTS_PER_FLUSH objects written in parallel (a power of two). A push
-  # is acknowledged when its object is registered, so the interval is most of what a push waits (DESIGN.md D33, D34). 128 MiB is the size
+  # is acknowledged when its object is registered, so the interval is most of what a push waits (DESIGN.md 5.1). 128 MiB is the size
   # DESIGN.md 8 sizes the cell with: a gateway takes 200 MB/s there, and the interval ends first. With a smaller size a gateway that takes
-  # more than that in an interval cuts sooner, and makes more objects, more registrations and more slice reads (R2). A change needs a
+  # more than that in an interval cuts sooner, and makes more objects, more registrations and more slice reads (DESIGN.md 11.1). A change needs a
   # restart of the gateways.
   DISTRIBUTOR_FLUSH_BYTES: "134217728"
   DISTRIBUTOR_FLUSH_INTERVAL: "250ms"
@@ -35,6 +35,18 @@ data:
   # how many levels of local-store segments a replica merges while it is not the leader (0: none, only the leader merges; 1: level 0 into level 1,
   # which a new leader finds merged, and costs a third more volume writes). A change needs a restart of the nodes.
   FOLLOWER_MERGE_LEVELS: "0"
+
+  # How a node runs Raft (Monstera's docs/raft-tuning.md; the flags of `cowboy run node`). RAFT_STORE: badger-per-node (the default: one Badger store
+  # for all the replicas of a node in /data/raft, which syncs one write request after another), badger-per-replica, raft-wal (a write-ahead log each,
+  # with syncs of its own) or in-memory (tests). The store of a node cannot change over its data: down.sh and up.sh. The timeouts are durations; empty is
+  # Monstera's default (commit 250ms, heartbeat 2s, election 2s, leader lease 500ms).
+  RAFT_STORE: "badger-per-node"
+  RAFT_COMMIT_TIMEOUT: ""
+  RAFT_HEARTBEAT_TIMEOUT: ""
+  RAFT_ELECTION_TIMEOUT: ""
+  # how long a leader may go without contact with a quorum before it steps down (empty: 500ms; at most the heartbeat timeout): a stall of a node's
+  # process longer than this loses every shard the node leads (DESIGN.md 11.3)
+  RAFT_LEADER_LEASE_TIMEOUT: ""
 
   # The object store: an S3 bucket, here the SeaweedFS of s3.yaml. For Amazon S3 or another store, take s3.yaml out of kustomization.yaml and
   # set these (S3_ENDPOINT empty is Amazon S3; S3_INSECURE "false" is TLS; S3_REGION the bucket's) and put the keys of the store in the

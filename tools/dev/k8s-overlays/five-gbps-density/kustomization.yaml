@@ -1,0 +1,53 @@
+# 5 GB/s of the realistic load at the stream count of a prod cell (1M streams for each GB/s: 5M), with the zstd records, the Raft log of each
+# node on a volume of its own (raft-volume), the parallel flush and the bounded updates. In tools/dev/k8s:
+#
+#   ./nodes.sh 78                         and in config.yaml INGESTER_SHARDS "128", STAGING_SHARDS "32", INDEXER_SHARDS "16", IDSERVICE_SHARDS "64",
+#                                         FLUSH_MAX_AGE "10m", LOCAL_RETAIN "1m", DISTRIBUTOR_FLUSH_INTERVAL "1s", and the stream limits of the big
+#                                         tenants for 5M streams (cd ../loadgen && go run ./cmd/tenantlimits -streams 5000000 -factor 3)
+#   OVERLAY=../k8s-overlays/five-gbps-density ./up.sh
+#   LOAD=realistic PARALLELISM=85 K6_CPU=4 VUS=2000 MBPS=48 TOTAL_STREAMS=5000000 SEED_STREAMS=100 SEED_SECONDS=640 RAMP_SECONDS=300 \
+#     RUNGS="0.36:25m,0.6:15m,1:20m" PACE_ABORT=1 ./failover.sh
+#
+# Why this size. At 1.8 GB/s the 24 nodes' volumes wrote 140 to 150 MB/s each of the 250 MB/s they have (1.83 times the push rate in segments), and the
+# nodes at the top of the range lost leaders (DESIGN.md 11.3). At 5 GB/s the segments are 9.2 GB/s, and 78 nodes write 118 MB/s each, the rate of the quiet nodes of
+# that run. The shards keep their size: 128 Ingester shards hold 5.5M streams as 64 held 2M (about 43,000 streams a shard, 70 runs a second to flush), and a
+# node holds about 9 replicas of the 240 shards. The gateways keep every stream they see in a cache (1.5 KB each: 8 GiB at 5.5M streams), so they have 24 GiB
+# and 34 of them take 150 MB/s each. A cut is an object, and every Ingester replica reads its range of every object: 34 gateways cutting every 250 ms
+# at 128 shards and 3 replicas are 52,000 range GETs a second, which a SeaweedFS filer does not take; at a cut every second they are 13,000 (the 5 GB/s run
+# of the old design had 18,000). The object store holds 1.5 GB/s of staging objects for the flush age and 1 GB/s of chunks for as long as the run lasts: 16
+# volume servers of two 400 Gi volumes (two volumes of 250 MB/s each, and 8 servers took 2.5 GB/s of writes at 320 MB/s a volume).
+# The volume servers are a StatefulSet with claims that outlive their pods (s3-volume-persistent.yaml): the ladder's first run lost one to a kill from
+# outside the test and, with it, the staging objects in its ephemeral volumes (DESIGN.md 11.2). The Raft settings of the run: the lease at the heartbeat
+# timeout (RAFT_LEADER_LEASE_TIMEOUT "2s" in config.yaml), so that a stall of a node's process up to that moves no leader.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../raft-volume
+  - s3-volume-persistent.yaml
+patches:
+  - target: {kind: Deployment, name: cowboy-gateway}
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 34
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/limits/memory
+        value: 24Gi
+      - op: replace
+        path: /spec/template/spec/containers/0/env
+        value:
+          - {name: GOGC, value: "100"}
+          - {name: GOMEMLIMIT, value: 21GiB}
+  - target: {kind: Deployment, name: cowboy-s3}
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 28
+  # the volume servers of the object store are a StatefulSet with claims that outlive the pods (s3-volume-persistent.yaml), not the Deployment
+  - target: {kind: Deployment, name: cowboy-s3-volume}
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: cowboy-s3-volume

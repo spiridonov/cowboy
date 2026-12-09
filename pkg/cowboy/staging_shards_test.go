@@ -29,8 +29,8 @@ import (
 	"github.com/spiridonov/cowboy/pkg/workers"
 )
 
-// The StagingService is sharded by the hash of the route in the object path (DESIGN.md D30), the key bucket bits are a property of each object
-// (D31), and an Ingester shard asks every StagingService shard for the objects it has not adopted. The tests here run the whole
+// The StagingService is sharded by the hash of the route in the object path (DESIGN.md 5.4), the key bucket bits are a property of each object
+// (DESIGN.md 4.4), and an Ingester shard asks every StagingService shard for the objects it has not adopted. The tests here run the whole
 // system, in both modes, over several StagingService shards, Distributors with different bits, Ingester layouts finer than the
 // buckets, a StagingService shard that cannot be reached, and a worker that starts over. What every one of them ends with is the
 // same: every line is queryable once, and the StagingService has nothing left on any shard.
@@ -477,7 +477,7 @@ func (h *harness) objectBits() map[string]int {
 }
 
 // Distributors with bits 6, 10, 12 and 16 write into the same system at the same time: every line is queryable and every object
-// completes and is collected, whatever bits it was written with, because the marks are key ranges (D31).
+// completes and is collected, whatever bits it was written with, because the marks are key ranges (DESIGN.md 4.4).
 func runDistributorsWithDifferentBitsShareTheSystem(t *testing.T, mk maker) {
 	h := mk(t, func(c *Config) { c.StagingShards = 2; c.Distributor.BucketBits = 10 })
 	ctx := context.Background()
@@ -548,7 +548,7 @@ func TestClusteredDistributorsWithDifferentBitsShareTheSystem(t *testing.T) {
 // ---------------------------------------------------------------- Ingester shards narrower than a bucket
 
 // An Ingester layout with more shards than an object has buckets: with 6 bits there are 64 buckets, and each of these shards is half of
-// one, so two shards read the same frame, keep their own streams and mark only their own range (D31). Everything is still queryable
+// one, so two shards read the same frame, keep their own streams and mark only their own range (DESIGN.md 4.4). Everything is still queryable
 // and the objects complete.
 func runIngesterShardsNarrowerThanTheBuckets(t *testing.T, mk maker, ingesterShards int) {
 	h := mk(t, func(c *Config) {

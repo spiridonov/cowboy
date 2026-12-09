@@ -1,0 +1,108 @@
+# The 5 GB/s run of five-gbps-density with the data bucket of the Loki cell it runs in as the object store, instead of the SeaweedFS of this
+# directory's base: Amazon S3, the keys of the run under the prefix cowboy/five-gbps/ and nothing else of the bucket's. In tools/dev/k8s,
+# the same steps as five-gbps-density (nodes.sh, the values of config.yaml, the load) with this overlay:
+#
+#   OVERLAY=../k8s-overlays/five-gbps-loki-bucket SHARED_NAMESPACE=1 NAMESPACE=loki-dev-002 ./up.sh
+#
+# WARNING: the one run of this overlay (2026-12-08, README.md "The bucket of a Loki cell", DESIGN.md 11.4) slowed down the Loki cell that owns the
+# bucket: at 1.4 to 1.9 GB/s S3 answered 503 SlowDown, and for 17 minutes the cell's own requests to the bucket were 10 to 40 times slower, with a few
+# failing. The rungs below 1.4 GB/s have not been tried. Watch the cell's metrics from the first minute (the queries are in README.md).
+#
+# What makes it safe to put in a bucket that is not Cowboy's (README.md, "The bucket of a Loki cell"):
+#  - Every key of Cowboy has the prefix, in the client (pkg/objstore: a bucket on Amazon S3 is refused without one, and is never made),
+#    and nothing in Cowboy lists the bucket: a delete is of a key Cowboy wrote, which the StagingService registered.
+#  - up.sh runs `cowboy objstore check --expect-empty` as the nodes' service account first: the bucket answers, the role can write, and
+#    the prefix is empty, so that a run does not start over the objects of another.
+#  - down.sh runs `cowboy objstore purge` before it deletes anything, which deletes what is under the prefix and nothing outside it.
+#
+# The credentials are the role of the service account of the Loki cell (IRSA: the pods are Loki's account's, so they hold what its role
+# holds on the whole bucket, which the prefix and the checks above do not limit). The secret of the SeaweedFS (cowboy-s3-credentials, which
+# up.sh still makes) is taken out of the pods: the keys in it would be used before the role is.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../five-gbps-density
+patches:
+  # the object store of the run is not in the cluster
+  - target: {kind: Service, name: cowboy-s3}
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: cowboy-s3
+  - target: {kind: Service, name: cowboy-s3-backend}
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: cowboy-s3-backend
+  - target: {kind: Deployment, name: cowboy-s3}
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: cowboy-s3
+  - target: {kind: Deployment, name: cowboy-s3-backend}
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: cowboy-s3-backend
+  - target: {kind: StatefulSet, name: cowboy-s3-volume}
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: cowboy-s3-volume
+  # where the objects go: Amazon S3 over TLS, a bucket that is there (Cowboy does not make one on Amazon S3), and the run's prefix
+  # (objstore.sh takes only cowboy/NAME/). S3_SERVICE_ACCOUNT is for up.sh and down.sh: the account the pods below run as.
+  - target: {kind: ConfigMap, name: cowboy-settings}
+    patch: |-
+      - op: replace
+        path: /data/S3_ENDPOINT
+        value: s3.dualstack.us-east-2.amazonaws.com
+      - op: replace
+        path: /data/S3_BUCKET
+        value: dev-us-east-0-loki-dev-002-data
+      - op: replace
+        path: /data/S3_REGION
+        value: us-east-2
+      - op: replace
+        path: /data/S3_PREFIX
+        value: cowboy/five-gbps/
+      - op: replace
+        path: /data/S3_INSECURE
+        value: "false"
+      - op: replace
+        path: /data/S3_CREATE_BUCKET
+        value: "false"
+      - op: add
+        path: /data/S3_SERVICE_ACCOUNT
+        value: loki
+  # the pods that use the bucket run as the service account of Loki's role, and have no static keys: the second entry of the envFrom of
+  # the first container is the secret
+  - target: {kind: Deployment, name: cowboy-gateway}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/serviceAccountName
+        value: loki
+      - op: test
+        path: /spec/template/spec/containers/0/envFrom/1/secretRef/name
+        value: cowboy-s3-credentials
+      - op: remove
+        path: /spec/template/spec/containers/0/envFrom/1
+  - target: {kind: StatefulSet, name: cowboy-node}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/serviceAccountName
+        value: loki
+      - op: test
+        path: /spec/template/spec/containers/0/envFrom/1/secretRef/name
+        value: cowboy-s3-credentials
+      - op: remove
+        path: /spec/template/spec/containers/0/envFrom/1

@@ -8,7 +8,7 @@ package com.spiridonov.cowboy.corepb;
 // is in the partition given by the low bits of its ID. LookupStreams, ResolveStreams and
 // GetStreams each name one partition of one tenant and are routed by a hash of (tenant,
 // partition); TouchStreams and EvictStreams name a physical shard. Each partition enforces its share of
-// the tenant's limit on a counter of its own. See DESIGN.md, 5.3 and D28.
+// the tenant's limit on a counter of its own. See DESIGN.md, 5.3 and DESIGN.md 5.3.
 
 // ---------------------------------------------------------------- requests and responses
 
@@ -60,6 +60,10 @@ message ResolveStreamsRequest {
   // The partition every stream is in and the partition count the caller assumes, as in LookupStreams.
   uint32 partition = 3;
   uint32 partitions = 4;
+  // The streams are shards of a hot stream, which an Ingester makes (DESIGN.md 5.9): each has the label __stream_shard__. They are stored
+  // inactive: they have an ID and labels, and are never counted against the tenant's limit of active streams, nor refused for it. A stream
+  // that has no such label is INVALID.
+  bool derived = 5;
 }
 
 message ResolveStreamsResponse {

@@ -193,7 +193,7 @@ func TestAddingBelowTheHeadMovesTheHead(t *testing.T) {
 }
 
 // The point of the heads: after many rows have been added to a block and deleted from its front, a scan from the head does not walk
-// them. A poll of the Ingester leaders every 100 ms over such a block took a third of a core with no load at all (DESIGN.md R26).
+// them. A poll of the Ingester leaders every 100 ms over such a block took a third of a core with no load at all (DESIGN.md 11.3).
 func TestAScanDoesNotWalkTheRowsDeletedBeforeTheHead(t *testing.T) {
 	if testing.Short() {
 		t.Skip("it writes and deletes 8,000 rows")

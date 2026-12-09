@@ -65,7 +65,7 @@ func runningLoops(c *Config) {
 }
 
 // The leader's parts of the worker, the poll, the tick, the flush, the reports and the GC, run on the replica that leads the shard
-// and on no other (M2, DESIGN.md D9). Every replica of every shard goes on downloading and holding the lines.
+// and on no other (DESIGN.md 9.2 and 5.5). Every replica of every shard goes on downloading and holding the lines.
 func TestOnlyTheLeaderOfAShardRunsTheLeadersParts(t *testing.T) {
 	h := buildWith(t, true, nil, runningLoops)
 	require.NoError(t, h.sys.Start(context.Background()))
@@ -101,7 +101,7 @@ func TestOnlyTheLeaderOfAShardRunsTheLeadersParts(t *testing.T) {
 	}, 20*time.Second, 20*time.Millisecond, "every replica of a shard holds the slices, the followers too")
 }
 
-// Every replica of every Ingester shard, the leader and the followers, runs the replica's part of its worker (M2): it follows the core of
+// Every replica of every Ingester shard, the leader and the followers, runs the replica's part of its worker (DESIGN.md 9.2): it follows the core of
 // its own replica, in the process, and downloads its slices; and the data a push brings is on all of them.
 func TestEveryReplicaFollowsItsOwnCoreAndHoldsTheSlices(t *testing.T) {
 	h := buildWith(t, true, nil, runningLoops)
@@ -218,7 +218,7 @@ func TestAnotherReplicaTakesTheLeadersPartsWhenTheLeaderGoes(t *testing.T) {
 }
 
 // A replica whose node has a zone label and a client that has a zone: the recent reads, which any replica of a shard can answer,
-// go to the replica in the client's zone (M1), and to the others only when it cannot answer.
+// go to the replica in the client's zone (DESIGN.md 9.1), and to the others only when it cannot answer.
 func TestRecentReadsGoToTheReplicasInTheZoneOfTheClient(t *testing.T) {
 	h := buildWith(t, true, func(c *ClusterConfig) {
 		c.Zones, c.ClientZone = []string{"zone-a", "zone-b", "zone-c"}, "zone-b"

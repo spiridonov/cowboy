@@ -18,7 +18,7 @@ func appliedIndex(t *testing.T, c *Core) uint64 {
 	return v
 }
 
-// Every update commits the log index of its entry together with its rows (DESIGN.md M8): a restart then skips the entries
+// Every update commits the log index of its entry together with its rows (DESIGN.md 9.8): a restart then skips the entries
 // Raft replays into a core that already holds them. An update that opens its transaction on the raw store, and so records
 // nothing, is what this test finds.
 func TestCore_EveryUpdateRecordsItsLogIndex(t *testing.T) {

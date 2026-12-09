@@ -1,0 +1,9 @@
+# five-gbps-loki-bucket with a flush age of 2 h: the nodes' volumes of components/realistic-flush. Everything in the header of
+# five-gbps-loki-bucket applies, the WARNING first: the one run on that bucket slowed the Loki cell down at 1.4 GB/s (DESIGN.md 11.4). A flush age of
+# 2 h cuts the chunk PUTs 12 times, not the 4,700 range GETs a second of the slice reads at rung 1 (13,000 at 5 GB/s) that S3 gives a new prefix.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../five-gbps-loki-bucket
+components:
+  - ../components/realistic-flush

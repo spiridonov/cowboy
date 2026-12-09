@@ -55,7 +55,7 @@ func TestBucketAndKeyBucket(t *testing.T) {
 	require.Equal(t, ByUnit("a", 1, 0), ByUnit("a", 1, 0))
 }
 
-// A bucket is a prefix of the key, so the buckets of more bits refine the buckets of fewer exactly (DESIGN.md D31).
+// A bucket is a prefix of the key, so the buckets of more bits refine the buckets of fewer exactly (DESIGN.md 4.4).
 func TestKeyBucketsRefine(t *testing.T) {
 	for _, k := range []uint32{0, 1, 0x003fffff, 0x00400000, 0x7fffffff, 0x80000000, 0xdeadbeef, 0xffffffff} {
 		for bits := MinKeyBucketBits; bits < MaxKeyBucketBits; bits++ {

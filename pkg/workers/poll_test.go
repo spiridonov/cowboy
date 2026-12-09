@@ -403,9 +403,10 @@ func TestTwoWorkersWithTheSameInputSendTheSameRequest(t *testing.T) {
 	require.Equal(t, want, ingB.adoptedPaths())
 }
 
-// A request carries at most MaxBatch slices, and the batches follow the order: the slices are not reordered between them.
-func TestPollSendsTheSlicesInBatchesOfAtMostMaxBatch(t *testing.T) {
-	const n = 2*corepb.MaxBatch + 5000
+// A request carries at most MaxAdoptSlices slices (an update of the core is one transaction), and the batches follow the order: the slices are not
+// reordered between them.
+func TestPollSendsTheSlicesInBatchesOfAtMostMaxAdoptSlices(t *testing.T) {
+	const n = 2*corepb.MaxAdoptSlices + 500
 	var a []*corepb.StagedSlice
 	for i := 0; i < n; i++ {
 		a = append(a, slice(fmt.Sprintf("p%06d", i), int64(n-i))) // listed in reverse order of registration
@@ -419,7 +420,7 @@ func TestPollSendsTheSlicesInBatchesOfAtMostMaxBatch(t *testing.T) {
 	for _, req := range ing.adopts {
 		sizes = append(sizes, len(req.Slices))
 	}
-	require.Equal(t, []int{corepb.MaxBatch, corepb.MaxBatch, 5000}, sizes)
+	require.Equal(t, []int{corepb.MaxAdoptSlices, corepb.MaxAdoptSlices, 500}, sizes)
 	got := ing.adoptedPaths()
 	require.Len(t, got, n)
 	require.Equal(t, fmt.Sprintf("p%06d", n-1), got[0], "the oldest registration first")
@@ -430,7 +431,7 @@ func TestPollSendsTheSlicesInBatchesOfAtMostMaxBatch(t *testing.T) {
 // A batch that the core refuses ends the adoption of that poll, with the error and the errors of the shards; what the core took stays.
 func TestPollStopsAtABatchTheCoreRefuses(t *testing.T) {
 	var a []*corepb.StagedSlice
-	for i := 0; i < 2*corepb.MaxBatch+10; i++ {
+	for i := 0; i < 2*corepb.MaxAdoptSlices+10; i++ {
 		a = append(a, slice(fmt.Sprintf("p%06d", i), int64(i)))
 	}
 	stg := &stagingSpy{pending: map[string][]*corepb.StagedSlice{"A": a, "B": {slice("b", 1)}}, failListPending: func(shard string, _ *corepb.ListPendingRequest) error {

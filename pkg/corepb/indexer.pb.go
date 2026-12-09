@@ -679,7 +679,11 @@ type SelectChunksRequest struct {
 	// About how many chunks a page holds; zero means 10000.
 	Limit int32 `protobuf:"varint,5,opt,name=limit,proto3" json:"limit,omitempty"`
 	// Empty for the first page, else the next_cursor of the previous one.
-	Cursor        []byte `protobuf:"bytes,6,opt,name=cursor,proto3" json:"cursor,omitempty"`
+	Cursor []byte `protobuf:"bytes,6,opt,name=cursor,proto3" json:"cursor,omitempty"`
+	// Only the streams whose ID is from min_id to max_id, both included, which is how Loki's query frontend shards a query (a shard is a range of
+	// the 64-bit fingerprints of streams). Both zero means every stream.
+	MinId         uint64 `protobuf:"varint,7,opt,name=min_id,json=minId,proto3" json:"min_id,omitempty"`
+	MaxId         uint64 `protobuf:"varint,8,opt,name=max_id,json=maxId,proto3" json:"max_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -754,6 +758,20 @@ func (x *SelectChunksRequest) GetCursor() []byte {
 		return x.Cursor
 	}
 	return nil
+}
+
+func (x *SelectChunksRequest) GetMinId() uint64 {
+	if x != nil {
+		return x.MinId
+	}
+	return 0
+}
+
+func (x *SelectChunksRequest) GetMaxId() uint64 {
+	if x != nil {
+		return x.MaxId
+	}
+	return 0
 }
 
 type SelectedStream struct {
@@ -1121,14 +1139,16 @@ const file_pkg_corepb_indexer_proto_rawDesc = "" +
 	"\x05units\x18\x01 \x03(\v2'.com.spiridonov.cowboy.corepb.UnitBatchR\x05units\"Z\n" +
 	"\x10AddUnitsResponse\x12#\n" +
 	"\rstreams_added\x18\x01 \x01(\x05R\fstreamsAdded\x12!\n" +
-	"\fchunks_added\x18\x02 \x01(\x05R\vchunksAdded\"\xf3\x01\n" +
+	"\fchunks_added\x18\x02 \x01(\x05R\vchunksAdded\"\xa1\x02\n" +
 	"\x13SelectChunksRequest\x129\n" +
 	"\x04unit\x18\x01 \x01(\v2%.com.spiridonov.cowboy.corepb.UnitRefR\x04unit\x12A\n" +
 	"\bmatchers\x18\x02 \x03(\v2%.com.spiridonov.cowboy.corepb.MatcherR\bmatchers\x12\x19\n" +
 	"\bstart_ns\x18\x03 \x01(\x03R\astartNs\x12\x15\n" +
 	"\x06end_ns\x18\x04 \x01(\x03R\x05endNs\x12\x14\n" +
 	"\x05limit\x18\x05 \x01(\x05R\x05limit\x12\x16\n" +
-	"\x06cursor\x18\x06 \x01(\fR\x06cursor\"x\n" +
+	"\x06cursor\x18\x06 \x01(\fR\x06cursor\x12\x15\n" +
+	"\x06min_id\x18\a \x01(\x04R\x05minId\x12\x15\n" +
+	"\x06max_id\x18\b \x01(\x04R\x05maxId\"x\n" +
 	"\x0eSelectedStream\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x16\n" +
 	"\x06labels\x18\x02 \x01(\tR\x06labels\x12>\n" +

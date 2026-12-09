@@ -118,13 +118,13 @@ func TestEveryMessageRoundTrips(t *testing.T) {
 
 func TestValidateRejectsBadRequests(t *testing.T) {
 	over := make([]uint64, MaxObjectStreams+1)
-	tooMany := make([]*ChunkRef, MaxBatch+1)
+	tooMany := make([]*ChunkRef, MaxAddChunks+1)
 	for i := range tooMany {
 		tooMany[i] = &ChunkRef{From: 1, Through: 2, Entries: 1, Size: 1}
 	}
 	unit := &UnitRef{Tenant: "t"}
 	reg := []*StreamReg{{Labels: "{}"}}
-	tooManyThrough := make([]*StreamThrough, MaxBatch+1)
+	tooManyThrough := make([]*StreamThrough, MaxAdvanceStreams+1)
 	for i := range tooManyThrough {
 		tooManyThrough[i] = &StreamThrough{Tenant: "t", Id: uint64(i), Through: 1}
 	}
@@ -185,23 +185,25 @@ func TestValidateRejectsBadRequests(t *testing.T) {
 		"report: no path (adopted)":                            &ReportSlicesRequest{Adopted: []*SliceMark{{KeyLo: 0, KeyHi: 1}}},
 		"report: backwards range":                              &ReportSlicesRequest{Flushed: []*SliceMark{{Path: "p", KeyLo: 1 << 20, KeyHi: 1<<20 - 1}}},
 		"report: nil mark":                                     &ReportSlicesRequest{Flushed: []*SliceMark{nil}},
-		"report: too many":                                     &ReportSlicesRequest{Flushed: make([]*SliceMark, MaxBatch+1)},
-		"report: too many together":                            &ReportSlicesRequest{Flushed: make([]*SliceMark, MaxBatch), Adopted: make([]*SliceMark, 1)},
+		"report: too many":                                     &ReportSlicesRequest{Flushed: make([]*SliceMark, MaxReportMarks+1)},
+		"report: too many together":                            &ReportSlicesRequest{Flushed: make([]*SliceMark, MaxReportMarks), Adopted: make([]*SliceMark, 1)},
+		"report: too many objects":                             &ReportSlicesRequest{Flushed: marksOf(MaxReportObjects + 1)},
+		"report: too many objects, in two lists":               &ReportSlicesRequest{Flushed: marksOf(MaxReportObjects), Adopted: []*SliceMark{{Path: "another", KeyLo: 0, KeyHi: 1}}},
 		"deletable: bad limit":                                 &ListDeletableObjectsRequest{Limit: MaxBatch + 1},
 		"drop: none":                                           &DropObjectsRequest{},
 		"drop: empty path":                                     &DropObjectsRequest{Paths: []string{"p", ""}},
-		"drop: too many":                                       &DropObjectsRequest{Paths: make([]string, MaxBatch+1)},
+		"drop: too many":                                       &DropObjectsRequest{Paths: make([]string, MaxDropObjects+1)},
 		"list reports: bad limit":                              &ListReportsRequest{Limit: -1},
 		"ack: none":                                            &AckReportsRequest{},
 		"ack: id 0":                                            &AckReportsRequest{Ids: []uint64{3, 0}},
-		"ack: too many":                                        &AckReportsRequest{Ids: make([]uint64, MaxBatch+1)},
+		"ack: too many":                                        &AckReportsRequest{Ids: make([]uint64, MaxAckReports+1)},
 
 		"adopt: none":          &AdoptSlicesRequest{},
 		"adopt: nil slice":     &AdoptSlicesRequest{Slices: []*StagedSlice{nil}},
 		"adopt: no path":       &AdoptSlicesRequest{Slices: []*StagedSlice{{Length: 1}}},
 		"adopt: zero length":   &AdoptSlicesRequest{Slices: []*StagedSlice{{Path: "p"}}},
 		"adopt: bad key range": &AdoptSlicesRequest{Slices: []*StagedSlice{{Path: "p", Length: 1, KeyLo: 5, KeyHi: 4}}},
-		"adopt: too many":      &AdoptSlicesRequest{Slices: make([]*StagedSlice, MaxBatch+1)},
+		"adopt: too many":      &AdoptSlicesRequest{Slices: make([]*StagedSlice, MaxAdoptSlices+1)},
 		"finalize through: 0":  &FinalizeThroughRequest{},
 		"gc: negative":         &RunGCRequest{RetainNanos: -1},
 
@@ -218,32 +220,51 @@ func TestValidateRejectsBadRequests(t *testing.T) {
 		"progress: no tenant late": &GetStreamProgressRequest{Streams: []*TenantStream{{Tenant: "t", Id: 1}, {Id: 2}}},
 		"progress: too many":       &GetStreamProgressRequest{Streams: tooManyRefs},
 
-		"known: too many":          &KnownStreamsRequest{Unit: unit, Ids: over},
-		"add streams: none":        &AddStreamsRequest{Unit: unit},
-		"add streams: no labels":   &AddStreamsRequest{Unit: unit, Streams: []*StreamDef{{Id: 1}}},
-		"add chunks: none":         &AddChunksRequest{Unit: unit},
-		"add chunks: empty stream": &AddChunksRequest{Unit: unit, Streams: []*StreamChunks{{Id: 1}}},
-		"add chunks: backwards":    &AddChunksRequest{Unit: unit, Streams: []*StreamChunks{{Id: 1, Chunks: []*ChunkRef{{From: 5, Through: 4, Entries: 1, Size: 1}}}}},
-		"add chunks: no entries":   &AddChunksRequest{Unit: unit, Streams: []*StreamChunks{{Id: 1, Chunks: []*ChunkRef{{From: 1, Through: 2, Size: 1}}}}},
-		"add chunks: no size":      &AddChunksRequest{Unit: unit, Streams: []*StreamChunks{{Id: 1, Chunks: []*ChunkRef{{From: 1, Through: 2, Entries: 1}}}}},
-		"add chunks: nil chunk":    &AddChunksRequest{Unit: unit, Streams: []*StreamChunks{{Id: 1, Chunks: []*ChunkRef{nil}}}},
-		"add chunks: too many":     &AddChunksRequest{Unit: unit, Streams: []*StreamChunks{{Id: 1, Chunks: tooMany}}},
-		"select: no matchers":      &SelectChunksRequest{Unit: unit},
-		"select: end before start": &SelectChunksRequest{Unit: unit, Matchers: []*Matcher{{Name: "a"}}, StartNs: 5, EndNs: 1},
-		"select: bad type":         &SelectChunksRequest{Unit: unit, Matchers: []*Matcher{{Name: "a", Type: 9}}},
-		"select: bad limit":        &SelectChunksRequest{Unit: unit, Matchers: []*Matcher{{Name: "a", Type: MatchType_MATCH_TYPE_EQUAL}}, Limit: MaxBatch + 1},
-		"unit: negative bucket":    &KnownStreamsRequest{Unit: &UnitRef{Tenant: "t", Bucket: -1}},
-		"unit: missing":            &KnownStreamsRequest{},
+		"resolve: too many streams":            &ResolveStreamsRequest{Tenant: "t", Streams: regsOf(MaxResolveStreams+1, 10)},
+		"resolve: too many label bytes":        &ResolveStreamsRequest{Tenant: "t", Streams: regsOf(MaxResolveLabelBytes/MaxLabelsLen+1, MaxLabelsLen)},
+		"resolve: labels too long":             &ResolveStreamsRequest{Tenant: "t", Streams: regsOf(1, MaxLabelsLen+1)},
+		"resolve: tenant too long":             &ResolveStreamsRequest{Tenant: strings.Repeat("t", MaxTenantLen+1), Streams: reg},
+		"touch: too many":                      &TouchStreamsRequest{Streams: touchedOf(MaxTouchStreams+1, "t")},
+		"touch: tenant too long":               &TouchStreamsRequest{Streams: touchedOf(1, strings.Repeat("t", MaxTenantLen+1))},
+		"evict: limit over the bound":          &EvictStreamsRequest{EvictAfterNanos: 1, Limit: MaxEvictLimit + 1},
+		"register: too many buckets in a cut":  &RegisterObjectsRequest{Objects: bucketsCut(MaxRegisterBuckets/MaxObjectsPerRegistration+1, MaxObjectsPerRegistration)},
+		"register: too many buckets in object": one(&ObjectRegistration{Path: "p", Size: int64(10*(MaxObjectBuckets+1) + 8), Bits: 16, Buckets: bucketRangesOf(MaxObjectBuckets + 1)}),
+		"advance: tenant too long":             &AdvanceStreamsRequest{Streams: []*StreamThrough{{Tenant: strings.Repeat("t", MaxTenantLen+1), Id: 1, Through: 1}}},
+		"add streams: labels too long":         &AddStreamsRequest{Unit: unit, Streams: []*StreamDef{{Id: 1, Labels: strings.Repeat("l", MaxLabelsLen+1)}}},
+		"add streams: tenant too long":         &AddStreamsRequest{Unit: &UnitRef{Tenant: strings.Repeat("t", MaxTenantLen+1)}, Streams: []*StreamDef{{Id: 1, Labels: "{}"}}},
+		"add chunks: tenant too long":          &AddChunksRequest{Unit: &UnitRef{Tenant: strings.Repeat("t", MaxTenantLen+1)}, Streams: []*StreamChunks{{Id: 1, Chunks: []*ChunkRef{{From: 1, Through: 2, Entries: 1, Size: 1}}}}},
+		"add units: too many items":            &AddUnitsRequest{Units: []*UnitBatch{{Unit: unit, Streams: defsOf(MaxUnitItems + 1)}}},
+		"add units: labels too long":           &AddUnitsRequest{Units: []*UnitBatch{{Unit: unit, Streams: []*StreamDef{{Id: 1, Labels: strings.Repeat("l", MaxLabelsLen+1)}}}}},
+		"add units: tenant too long":           &AddUnitsRequest{Units: []*UnitBatch{{Unit: &UnitRef{Tenant: strings.Repeat("t", MaxTenantLen+1)}, Streams: []*StreamDef{{Id: 1, Labels: "{}"}}}}},
+		"known: too many":                      &KnownStreamsRequest{Unit: unit, Ids: over},
+		"add streams: none":                    &AddStreamsRequest{Unit: unit},
+		"add streams: no labels":               &AddStreamsRequest{Unit: unit, Streams: []*StreamDef{{Id: 1}}},
+		"add chunks: none":                     &AddChunksRequest{Unit: unit},
+		"add chunks: empty stream":             &AddChunksRequest{Unit: unit, Streams: []*StreamChunks{{Id: 1}}},
+		"add chunks: backwards":                &AddChunksRequest{Unit: unit, Streams: []*StreamChunks{{Id: 1, Chunks: []*ChunkRef{{From: 5, Through: 4, Entries: 1, Size: 1}}}}},
+		"add chunks: no entries":               &AddChunksRequest{Unit: unit, Streams: []*StreamChunks{{Id: 1, Chunks: []*ChunkRef{{From: 1, Through: 2, Size: 1}}}}},
+		"add chunks: no size":                  &AddChunksRequest{Unit: unit, Streams: []*StreamChunks{{Id: 1, Chunks: []*ChunkRef{{From: 1, Through: 2, Entries: 1}}}}},
+		"add chunks: nil chunk":                &AddChunksRequest{Unit: unit, Streams: []*StreamChunks{{Id: 1, Chunks: []*ChunkRef{nil}}}},
+		"add chunks: too many":                 &AddChunksRequest{Unit: unit, Streams: []*StreamChunks{{Id: 1, Chunks: tooMany}}},
+		"select: no matchers":                  &SelectChunksRequest{Unit: unit},
+		"select: end before start":             &SelectChunksRequest{Unit: unit, Matchers: []*Matcher{{Name: "a"}}, StartNs: 5, EndNs: 1},
+		"select: bad type":                     &SelectChunksRequest{Unit: unit, Matchers: []*Matcher{{Name: "a", Type: 9}}},
+		"select: bad limit":                    &SelectChunksRequest{Unit: unit, Matchers: []*Matcher{{Name: "a", Type: MatchType_MATCH_TYPE_EQUAL}}, Limit: MaxBatch + 1},
+		"unit: negative bucket":                &KnownStreamsRequest{Unit: &UnitRef{Tenant: "t", Bucket: -1}},
+		"unit: missing":                        &KnownStreamsRequest{},
 	} {
 		require.Error(t, r.Validate(), name)
 	}
 }
 
 func TestValidateAcceptsGoodRequests(t *testing.T) {
-	batchThrough := make([]*StreamThrough, MaxBatch)
+	unit := &UnitRef{Tenant: "t"}
+	batchThrough := make([]*StreamThrough, MaxAdvanceStreams)
 	batchRefs := make([]*TenantStream, MaxBatch)
 	for i := range batchThrough {
 		batchThrough[i] = &StreamThrough{Tenant: "t", Id: uint64(i), Through: 1}
+	}
+	for i := range batchRefs {
 		batchRefs[i] = &TenantStream{Tenant: "t", Id: uint64(i)}
 	}
 	for name, r := range map[string]interface{ Validate() error }{
@@ -271,6 +292,22 @@ func TestValidateAcceptsGoodRequests(t *testing.T) {
 		"advance, a batch":  &AdvanceStreamsRequest{Streams: batchThrough},
 		"progress":          &GetStreamProgressRequest{Streams: []*TenantStream{{Tenant: "t"}, {Tenant: "u", Id: 1<<64 - 1}, {Tenant: "t"}}},
 		"progress, a batch": &GetStreamProgressRequest{Streams: batchRefs},
+
+		"resolve, the most streams":       &ResolveStreamsRequest{Tenant: strings.Repeat("t", MaxTenantLen), Streams: regsOf(MaxResolveStreams, MaxResolveLabelBytes/MaxResolveStreams)},
+		"resolve, the most label bytes":   &ResolveStreamsRequest{Tenant: "t", Streams: regsOf(MaxResolveLabelBytes/MaxLabelsLen, MaxLabelsLen)},
+		"touch, the most":                 &TouchStreamsRequest{Streams: touchedOf(MaxTouchStreams, strings.Repeat("t", MaxTenantLen))},
+		"evict, the most":                 &EvictStreamsRequest{EvictAfterNanos: 1, ActiveAfterNanos: 1, Limit: MaxEvictLimit},
+		"register, the most buckets":      &RegisterObjectsRequest{Objects: bucketsCut(MaxRegisterBuckets/MaxObjectsPerRegistration, MaxObjectsPerRegistration)},
+		"register, the most in an object": one(&ObjectRegistration{Path: "p", Size: int64(10*MaxObjectBuckets + 8), Bits: 16, Buckets: bucketRangesOf(MaxObjectBuckets)}),
+		"report, the most objects":        &ReportSlicesRequest{Flushed: marksOf(MaxReportObjects)},
+		"report, the most marks":          &ReportSlicesRequest{Flushed: marksOfOneObject(MaxReportMarks)},
+		"drop, the most":                  &DropObjectsRequest{Paths: pathsOf(MaxDropObjects)},
+		"ack, the most":                   &AckReportsRequest{Ids: idsOf(MaxAckReports)},
+		"adopt, the most":                 &AdoptSlicesRequest{Slices: slicesOf(MaxAdoptSlices)},
+		"advance, the longest tenant":     &AdvanceStreamsRequest{Streams: []*StreamThrough{{Tenant: strings.Repeat("t", MaxTenantLen), Id: 1, Through: 1}}},
+		"add streams, the longest":        &AddStreamsRequest{Unit: &UnitRef{Tenant: strings.Repeat("t", MaxTenantLen)}, Streams: []*StreamDef{{Id: 1, Labels: strings.Repeat("l", MaxLabelsLen)}}},
+		"add chunks, the most":            &AddChunksRequest{Unit: unit, Streams: []*StreamChunks{{Id: 1, Chunks: chunksOf(MaxAddChunks)}}},
+		"add units, the most items":       &AddUnitsRequest{Units: []*UnitBatch{{Unit: unit, Streams: defsOf(MaxUnitItems)}}},
 	} {
 		require.NoError(t, r.Validate(), name)
 	}
@@ -340,6 +377,100 @@ func sameRoute(n int) []*ObjectRegistration {
 	out := make([]*ObjectRegistration, n)
 	for i := range out {
 		out[i] = object(fmt.Sprintf("staging/route-7/%d.cpb", i))
+	}
+	return out
+}
+
+// The helpers of the tests of the bounds.
+
+func regsOf(n, labelsLen int) []*StreamReg {
+	out := make([]*StreamReg, n)
+	for i := range out {
+		out[i] = &StreamReg{Labels: strings.Repeat("l", labelsLen)}
+	}
+	return out
+}
+
+func touchedOf(n int, tenant string) []*TouchedStream {
+	out := make([]*TouchedStream, n)
+	for i := range out {
+		out[i] = &TouchedStream{Tenant: tenant, Id: uint64(i + 1)}
+	}
+	return out
+}
+
+// marksOf is n marks of n different objects.
+func marksOf(n int) []*SliceMark {
+	out := make([]*SliceMark, n)
+	for i := range out {
+		out[i] = &SliceMark{Path: fmt.Sprintf("staging/r/%d.cpb", i), KeyLo: 0, KeyHi: 1}
+	}
+	return out
+}
+
+// marksOfOneObject is n marks of one object.
+func marksOfOneObject(n int) []*SliceMark {
+	out := make([]*SliceMark, n)
+	for i := range out {
+		out[i] = &SliceMark{Path: "staging/r/0.cpb", KeyLo: uint32(2 * i), KeyHi: uint32(2*i + 1)}
+	}
+	return out
+}
+
+func pathsOf(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("staging/r/%d.cpb", i)
+	}
+	return out
+}
+
+func idsOf(n int) []uint64 {
+	out := make([]uint64, n)
+	for i := range out {
+		out[i] = uint64(i + 2)
+	}
+	return out
+}
+
+func slicesOf(n int) []*StagedSlice {
+	out := make([]*StagedSlice, n)
+	for i := range out {
+		out[i] = &StagedSlice{Path: fmt.Sprintf("staging/r/%d.cpb", i), Length: 1}
+	}
+	return out
+}
+
+func defsOf(n int) []*StreamDef {
+	out := make([]*StreamDef, n)
+	for i := range out {
+		out[i] = &StreamDef{Id: uint64(i + 1), Labels: "{}"}
+	}
+	return out
+}
+
+func chunksOf(n int) []*ChunkRef {
+	out := make([]*ChunkRef, n)
+	for i := range out {
+		out[i] = &ChunkRef{From: int64(i), Through: int64(i) + 1, Entries: 1, Size: 1}
+	}
+	return out
+}
+
+// bucketRangesOf is n buckets of an object of 16 bits, each a frame of 10 bytes from offset 8, in order.
+func bucketRangesOf(n int) []*BucketRange {
+	out := make([]*BucketRange, n)
+	for i := range out {
+		out[i] = &BucketRange{Bucket: uint32(i), Offset: int64(8 + 10*i), Length: 10}
+	}
+	return out
+}
+
+// bucketsCut is the objects of one route, each with n buckets of 16 bits.
+func bucketsCut(n, objects int) []*ObjectRegistration {
+	out := make([]*ObjectRegistration, objects)
+	for i := range out {
+		out[i] = &ObjectRegistration{Path: fmt.Sprintf("staging/r/%d.cpb", i), Size: int64(8 + 10*n), Bits: 16, Buckets: bucketRangesOf(n)}
 	}
 	return out
 }

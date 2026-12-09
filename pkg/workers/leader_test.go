@@ -101,7 +101,7 @@ func fast(c *IngesterWorkerConfig) {
 }
 
 // A replica that is not the leader follows the core and holds the lines, and does none of the leader's work: it does not poll the
-// StagingService, tick, flush, finalize, report or purge (DESIGN.md D9). Start is the replica's part.
+// StagingService, tick, flush, finalize, report or purge (DESIGN.md 5.5). Start is the replica's part.
 func TestTheReplicaLoopDoesNoneOfTheLeadersWork(t *testing.T) {
 	r := newRig(t, 1, fast)
 	w := r.workers[0]

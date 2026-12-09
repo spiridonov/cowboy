@@ -106,6 +106,11 @@ func (c *clockCore) AdvanceStreams(req *coreapis.AdvanceStreamsRequest, log *slo
 	return c.CowboyIngesterCoreApi.AdvanceStreams(req, log)
 }
 
+func (c *clockCore) SetStreamShards(req *coreapis.SetStreamShardsRequest, log *slog.Logger) (*coreapis.SetStreamShardsResponse, error) {
+	req.Now = c.now.Load()
+	return c.CowboyIngesterCoreApi.SetStreamShards(req, log)
+}
+
 func (c *clockCore) AckReports(req *coreapis.AckReportsRequest, log *slog.Logger) (*coreapis.AckReportsResponse, error) {
 	req.Now = c.now.Load()
 	return c.CowboyIngesterCoreApi.AckReports(req, log)
@@ -981,9 +986,13 @@ func TestASyncOfMoreThanAPageOfSlicesHoldsThemAllAndGoesByTheClockOfTheFirstPage
 		}
 		slices[i] = &corepb.StagedSlice{Path: path, Offset: g[0].Offset, Length: g[len(g)-1].Offset + g[len(g)-1].Length - g[0].Offset, KeyLo: 0, KeyHi: 1<<32 - 1}
 	}
-	ar, err := r.ing.AdoptSlices(ctx, &corepb.AdoptSlicesRequest{Slices: slices}, r.shards[0].ID)
-	require.NoError(t, err)
-	require.EqualValues(t, n, ar.Adopted)
+	for rest := slices; len(rest) > 0; { // in requests of what an update takes
+		k := min(len(rest), corepb.MaxAdoptSlices)
+		ar, err := r.ing.AdoptSlices(ctx, &corepb.AdoptSlicesRequest{Slices: rest[:k]}, r.shards[0].ID)
+		require.NoError(t, err)
+		require.EqualValues(t, k, ar.Adopted)
+		rest = rest[k:]
+	}
 
 	paged := &pagedIngester{IngesterClientApi: r.ing, afterFirst: func() { r.at(30 * time.Second) }}
 	w.cfg.Ingester = paged
@@ -997,8 +1006,8 @@ func TestASyncOfMoreThanAPageOfSlicesHoldsThemAllAndGoesByTheClockOfTheFirstPage
 	require.Len(t, r.recent("t", anyApp, 0, 1<<62), 1)
 
 	require.Equal(t, 1, r.settle(), "the stream is one run of all the slices")
-	require.EqualValues(t, 2, paged.finalizes.Load(), "2000 slices and then 5")
+	require.EqualValues(t, 3, paged.finalizes.Load(), "1000 slices, 1000 and then 5")
 	require.Empty(t, r.slicesOf(r.shards[0]))
 	require.Zero(t, r.flushOnce())
-	require.EqualValues(t, 2, paged.finalizes.Load(), "a flush with nothing new to finalize does not ask the core again")
+	require.EqualValues(t, 3, paged.finalizes.Load(), "a flush with nothing new to finalize does not ask the core again")
 }

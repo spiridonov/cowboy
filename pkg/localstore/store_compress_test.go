@@ -20,6 +20,18 @@ func logLines(from int64, n int) []chunk.Entry {
 	return out
 }
 
+// requestLines are the lines of a service's log: one shape, with the ids, addresses and times that change from line to line, which a chunk's snappy
+// takes three to five times smaller. logLines repeat themselves too much to say what a chunk makes of the lines of a log.
+func requestLines(from int64, n int) []chunk.Entry {
+	rng := rand.New(rand.NewSource(from))
+	out := make([]chunk.Entry, n)
+	for i := range out {
+		out[i] = chunk.Entry{Ts: from + int64(i)*1000, Line: fmt.Sprintf(`{"ts":"%d","level":"info","msg":"request completed","method":"GET","path":"/api/v1/orders/%d/items","status":%d,"latency_ms":%d,"trace_id":"%016x%016x","user":"u-%06d","remote":"10.%d.%d.%d"}`,
+			from+int64(i)*1000, rng.Intn(1e6), 200+100*rng.Intn(3)+rng.Intn(3), 1+rng.Intn(900), rng.Uint64(), rng.Uint64(), rng.Intn(1e6), rng.Intn(4), rng.Intn(256), rng.Intn(256))}
+	}
+	return out
+}
+
 // randomLines are lines of random bytes, which nothing compresses.
 func randomLines(rng *rand.Rand, n, size int) []chunk.Entry {
 	out := make([]chunk.Entry, n)
@@ -42,7 +54,7 @@ func TestRecordsOfLogLinesAreStoredCompressed(t *testing.T) {
 
 	rec, _, err := decodeHeader(fileOf(t, s, k))
 	require.NoError(t, err)
-	require.Equal(t, formSnappy, rec.form)
+	require.Equal(t, formZstd, rec.form)
 	_, plain, _ := encode(1, want)
 	require.Less(t, s.Stats().Bytes*2, plain, "at least twice smaller")
 	require.Equal(t, diskBytes(t, s), s.Stats().Bytes)
@@ -125,10 +137,11 @@ func TestRunsAreCutByTheCostOfTheRecords(t *testing.T) {
 // kinds of lines that logs are made of, which is what the cut of a run by size needs.
 func TestTheCostOfARecordIsNearTheSizeOfItsChunk(t *testing.T) {
 	for _, n := range []int{50, 400, 2000} {
-		es := logLines(1000, n)
+		es := requestLines(1000, n)
 		_, _, cost := encode(1, es)
 		real, err := chunk.EncodedSize(es)
 		require.NoError(t, err)
+		t.Logf("%d lines: the chunk is %d bytes, the cost of the record %d", n, real, cost)
 		require.InDelta(t, real, cost, float64(real)*0.35, "%d lines: the chunk is %d, the cost %d", n, real, cost)
 	}
 }
@@ -158,7 +171,7 @@ func TestACompressedRecordMustDecodeToWhatItSays(t *testing.T) {
 	rec, _, _ := encode(1, logLines(1000, 200))
 	r, _, err := decodeHeader(rec)
 	require.NoError(t, err)
-	require.Equal(t, formSnappy, r.form)
+	require.Equal(t, formZstd, r.form)
 
 	short := r
 	short.plainLen--

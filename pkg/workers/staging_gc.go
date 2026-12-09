@@ -17,7 +17,7 @@ import (
 // StagingGCConfig configures the staging object collector.
 type StagingGCConfig struct {
 	Staging coreapis.StagingServiceClientApi
-	// StagingLayout lists the StagingService shards (DESIGN.md D30). The collector asks it at the start of every pass and visits
+	// StagingLayout lists the StagingService shards (DESIGN.md 5.4). The collector asks it at the start of every pass and visits
 	// every shard. It is required.
 	StagingLayout topology.Layout
 	Bucket        objstore.Bucket
@@ -45,9 +45,10 @@ func (c *StagingGCConfig) defaults() {
 	if c.Interval == 0 {
 		c.Interval = 5 * time.Second
 	}
-	if c.PageSize == 0 {
+	if c.PageSize <= 0 {
 		c.PageSize = 1000
 	}
+	c.PageSize = min(c.PageSize, corepb.MaxDropObjects) // one DropObjects is one update of the shard
 	if c.DeleteBatch <= 0 {
 		c.DeleteBatch = defaultDeleteBatch
 	}

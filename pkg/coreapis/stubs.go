@@ -1672,6 +1672,56 @@ func (s *IngesterMonsteraStub) AdvanceStreams(ctx context.Context, methodReq *co
 	return methodResp, nilifyIfEmpty(rpcResp.Error)
 }
 
+func (s *IngesterMonsteraStub) SetStreamShards(ctx context.Context, methodReq *corepb.SetStreamShardsRequest, shardId string, opts ...mrpc.CallOption) (*corepb.SetStreamShardsResponse, error) {
+	settings := mrpc.ApplyCallOptions(opts...)
+	now := time.Now().UnixNano()
+
+	if err := methodReq.Validate(); err != nil {
+		return nil, mrpc.NewError(mrpc.InvalidRequest, err.Error())
+	}
+
+	methodReqBytes, err := methodReq.MarshalBinary()
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
+	}
+
+	rpcReq := &mrpc.Request{
+		Data:             methodReqBytes,
+		IdempotencyToken: settings.IdempotencyToken,
+		MethodNumber:     13,
+		Now:              now,
+	}
+	rpcReqBytes, err := rpcReq.MarshalVT()
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
+	}
+
+	clientResp, err := s.monsteraClient.UpdateShard(ctx, "CowboyIngester", shardId, rpcReqBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	rpcResp := &mrpc.Response{}
+	err = rpcResp.UnmarshalVT(clientResp.Data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+	methodResp := &corepb.SetStreamShardsResponse{}
+	err = methodResp.UnmarshalBinary(rpcResp.Data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+
+	if settings.ResponseMeta != nil {
+		*settings.ResponseMeta = mrpc.ResponseMeta{
+			Now:          now,
+			RaftLogIndex: clientResp.RaftLogIndex,
+		}
+	}
+
+	return methodResp, nilifyIfEmpty(rpcResp.Error)
+}
+
 func (s *IngesterMonsteraStub) ListShards(applicationName string) ([]string, error) {
 	shards, err := s.monsteraClient.ListShards(applicationName)
 	if err != nil {
@@ -2022,6 +2072,36 @@ func (s *IngesterNonclusteredStub) AdvanceStreams(ctx context.Context, req *core
 			defer adapter.mu.Unlock()
 
 			resp, err := adapter.core.AdvanceStreams(&mrpc.UpdateUnshardedRequest[*corepb.AdvanceStreamsRequest]{
+				Now:     now,
+				Payload: req,
+			}, s.logger)
+			if err != nil {
+				return nil, err
+			}
+			err = nilifyIfEmpty(resp.ApplicationError)
+			if err != nil {
+				return nil, err
+			}
+			if settings.ResponseMeta != nil {
+				*settings.ResponseMeta = mrpc.ResponseMeta{Now: now}
+			}
+			return resp.Payload, nil
+		}
+	}
+
+	return nil, fmt.Errorf("no shard found for shardId: %s", shardId)
+}
+
+func (s *IngesterNonclusteredStub) SetStreamShards(ctx context.Context, req *corepb.SetStreamShardsRequest, shardId string, opts ...mrpc.CallOption) (*corepb.SetStreamShardsResponse, error) {
+	settings := mrpc.ApplyCallOptions(opts...)
+	now := time.Now().UnixNano()
+
+	for _, adapter := range s.cowboyIngesterCores {
+		if adapter.id == shardId {
+			adapter.mu.Lock()
+			defer adapter.mu.Unlock()
+
+			resp, err := adapter.core.SetStreamShards(&mrpc.UpdateUnshardedRequest[*corepb.SetStreamShardsRequest]{
 				Now:     now,
 				Payload: req,
 			}, s.logger)

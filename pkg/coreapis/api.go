@@ -53,6 +53,8 @@ type TickRequest = mrpc.UpdateUnshardedRequest[*corepb.TickRequest]
 type TickResponse = mrpc.UpdateResponse[*corepb.TickResponse]
 type AdvanceStreamsRequest = mrpc.UpdateUnshardedRequest[*corepb.AdvanceStreamsRequest]
 type AdvanceStreamsResponse = mrpc.UpdateResponse[*corepb.AdvanceStreamsResponse]
+type SetStreamShardsRequest = mrpc.UpdateUnshardedRequest[*corepb.SetStreamShardsRequest]
+type SetStreamShardsResponse = mrpc.UpdateResponse[*corepb.SetStreamShardsResponse]
 type KnownStreamsRequest = mrpc.ReadRequest[*corepb.KnownStreamsRequest]
 type KnownStreamsResponse = mrpc.ReadResponse[*corepb.KnownStreamsResponse]
 type SelectChunksRequest = mrpc.ReadRequest[*corepb.SelectChunksRequest]
@@ -94,6 +96,7 @@ type IngesterClientApi interface {
 	FinalizeThrough(ctx context.Context, req *corepb.FinalizeThroughRequest, shardId string, opts ...mrpc.CallOption) (*corepb.FinalizeThroughResponse, error)
 	Tick(ctx context.Context, req *corepb.TickRequest, shardId string, opts ...mrpc.CallOption) (*corepb.TickResponse, error)
 	AdvanceStreams(ctx context.Context, req *corepb.AdvanceStreamsRequest, shardId string, opts ...mrpc.CallOption) (*corepb.AdvanceStreamsResponse, error)
+	SetStreamShards(ctx context.Context, req *corepb.SetStreamShardsRequest, shardId string, opts ...mrpc.CallOption) (*corepb.SetStreamShardsResponse, error)
 
 	ListShards(applicationName string) ([]string, error)
 }
@@ -146,6 +149,7 @@ type CowboyIngesterCoreApi interface {
 	FinalizeThrough(req *FinalizeThroughRequest, log *slog.Logger) (*FinalizeThroughResponse, error)
 	Tick(req *TickRequest, log *slog.Logger) (*TickResponse, error)
 	AdvanceStreams(req *AdvanceStreamsRequest, log *slog.Logger) (*AdvanceStreamsResponse, error)
+	SetStreamShards(req *SetStreamShardsRequest, log *slog.Logger) (*SetStreamShardsResponse, error)
 }
 
 type CowboyIndexerCoreApi interface {

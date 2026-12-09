@@ -42,7 +42,7 @@ names="TENANT VUS RATE DURATION STREAMS MIN_KB MAX_KB APPS NAMESPACES PODS INSTA
 indexed=""
 if [ "${LOAD:-}" = realistic ]; then
   script=../compose/load-realistic.js
-  names="MBPS CELL_MBPS STRUCTURED TOTAL_STREAMS TENANTS VUS DURATION SEED_RATE SEED_STREAMS SEED_SECONDS RAMP_SECONDS LIFETIME BURST SIGMA SEED"
+  names="MBPS CELL_MBPS STRUCTURED TOTAL_STREAMS TENANTS VUS DURATION SEED_RATE SEED_STREAMS SEED_SECONDS RAMP_SECONDS RUNGS RUNG_RAMP LIFETIME BURST SIGMA SEED"
   indexed="completionMode: Indexed" # each pod gets JOB_COMPLETION_INDEX: which share of the streams it makes
   export GEN_PODS=$parallelism
   names+=" GEN_PODS"
@@ -94,12 +94,20 @@ ${env}          resources:
 MANIFEST
 
 echo "waiting for the k6 pods to start"
+failing_since=0
 while :; do
-  # an image that cannot be pulled never starts: say so, not after minutes of retries
+  # an image that cannot be pulled never starts: say so, not after minutes of retries. A pull that fails once is not that: 85 pods pull one image
+  # at the same time, and some get ErrImagePull and are Running a minute later (the run of 2026-12-08 lost its load driver to one), so it is
+  # an error when some pod has been failing to pull for two minutes in a row
   reasons=$(kubectl -n "$ns" get pods -l job-name=$job -o jsonpath='{range .items[*]}{.status.containerStatuses[*].state.waiting.reason}{"\n"}{end}')
   if grep -qE 'ImagePullBackOff|ErrImagePull|InvalidImageName|CreateContainerConfigError' <<<"$reasons"; then
-    echo "a k6 pod cannot start: $(grep -E 'ImagePull|InvalidImage|CreateContainer' <<<"$reasons" | head -1) (kubectl --context $context -n $ns describe pods -l job-name=$job; is spiridonov1/cowboy-k6:dev pushed?)" >&2
-    exit 1
+    [ "$failing_since" -gt 0 ] || failing_since=$(date +%s)
+    if [ $(($(date +%s) - failing_since)) -ge 120 ]; then
+      echo "a k6 pod cannot start: $(grep -E 'ImagePull|InvalidImage|CreateContainer' <<<"$reasons" | head -1) (kubectl --context $context -n $ns describe pods -l job-name=$job; is spiridonov1/cowboy-k6:dev pushed?)" >&2
+      exit 1
+    fi
+  else
+    failing_since=0
   fi
   started=$(kubectl -n "$ns" get pods -l job-name=$job -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}' | grep -vc -e Pending -e '^$' || true)
   [ "$started" -ge "$parallelism" ] && break

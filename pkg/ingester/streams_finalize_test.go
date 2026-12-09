@@ -179,19 +179,29 @@ func TestCore_FinalizeThroughDeletesTheProgressRows(t *testing.T) {
 		require.Empty(t, streamRows(t, c))
 	})
 
-	t.Run("a batch of the largest size, and its deletion, are one transaction", func(t *testing.T) {
+	t.Run("a batch of the largest request is one transaction, and so is each call that deletes its rows, at most MaxRowsDeleted", func(t *testing.T) {
 		c := newCore(t)
 		slicesAdopted(t, c, 3)
 		var entries []*corepb.StreamThrough
-		for i := 0; i < corepb.MaxBatch; i++ {
+		for i := 0; i < corepb.MaxAdvanceStreams; i++ {
 			entries = append(entries, thru("a-tenant-with-a-name-of-some-length", uint64(i)*0x9e3779b97f4a7c15, uint64(1+i%3)))
 		}
-		require.EqualValues(t, corepb.MaxBatch, advance(t, c, 150, entries...))
-		require.Equal(t, corepb.MaxBatch, len(streamRows(t, c)))
+		require.EqualValues(t, corepb.MaxAdvanceStreams, advance(t, c, 150, entries...))
+		require.Equal(t, corepb.MaxAdvanceStreams, len(streamRows(t, c)))
 		require.EqualValues(t, 2, finalizeThrough(t, c, 200, 2))
-		require.Equal(t, corepb.MaxBatch/3, len(streamRows(t, c)), "the rows through 3 only, one in three")
+		// the rows through 2 are two thirds of the rows; a call deletes the most it may, and the same seq deletes the next ones
+		due := corepb.MaxAdvanceStreams - corepb.MaxAdvanceStreams/3
+		require.Equal(t, corepb.MaxAdvanceStreams-min(due, corepb.MaxRowsDeleted), len(streamRows(t, c)), "of the rows through 2 the call deleted the most it may")
+		for calls := 0; len(streamRows(t, c)) > corepb.MaxAdvanceStreams/3; calls++ {
+			require.Less(t, calls, 10)
+			require.EqualValues(t, 0, finalizeThrough(t, c, 200, 2), "no slice is left to finalize, and the same seq deletes the next rows")
+		}
+		require.Equal(t, corepb.MaxAdvanceStreams/3, len(streamRows(t, c)), "the rows through 3 only, one in three")
 		require.EqualValues(t, 1, finalizeThrough(t, c, 201, 3))
-		require.Empty(t, streamRows(t, c))
+		for calls := 0; len(streamRows(t, c)) > 0; calls++ {
+			require.Less(t, calls, 10)
+			finalizeThrough(t, c, 201, 3)
+		}
 		audit(t, c)
 	})
 

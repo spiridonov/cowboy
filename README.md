@@ -32,13 +32,13 @@ The query language is a stream selector plus `|=`, `!=`, `|~`, `!~` line filters
 The StagingService, the index of the staging objects, is sharded by the hash of the route in an object's path (the objects of one cut of a Distributor's buffer share it). Single-node mode runs two shards
 by default, so that every run exercises the fan-out of the workers over them (`--staging-shards`, a power of two, one is valid).
 
-The IdService, which gives streams their IDs and enforces the active-stream limit, is sharded by tenant partition (DESIGN.md D28, 5.3):
+The IdService, which gives streams their IDs and enforces the active-stream limit, is sharded by tenant partition (DESIGN.md 5.3):
 a tenant of up to `--partition-streams` active streams (100,000) is one partition, with an exact limit; a tenant with a larger limit of its own
 (`--tenant-stream-limit tenant=limit`, the same on every process, with `--max-streams-per-tenant` for the others) has several, spread over the
 shards. Single-node mode runs two shards by default (`--idservice-shards`, a power of two).
 A staging object is laid out by key bucket, the top `--bucket-bits` bits of the shard key (default 10, from 6 to 16, on the
 single-node command and the gateway). Each object records its own bits, so Distributors with different values can write side by
-side; keep at least as many buckets as Ingester shards (`2^bits >= --ingester-shards`), or a shard reads whole frames (DESIGN.md D31).
+side; keep at least as many buckets as Ingester shards (`2^bits >= --ingester-shards`), or a shard reads whole frames (DESIGN.md 4.4).
 
 Other modes: `run node` (a Monstera node with the cores and the Ingester workers next to them; it needs `--monstera-nodes` to
 reach the cluster and an object store that the gateway shares: `--object-dir`, or an S3 bucket, `--object-s3-bucket` with `--object-s3-endpoint` and the credentials in the environment), `run gateway` (the HTTP API on a `monstera.Client`; it takes

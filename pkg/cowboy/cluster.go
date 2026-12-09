@@ -31,8 +31,11 @@ type ClusterConfig struct {
 	// lets a client prefer its own, but it does not place replicas by them (DESIGN.md, section 9).
 	Zones []string
 	// ClientZone is the zone of the client of the cluster, the gateway: the reads that any replica can answer, which are the
-	// recent reads and the ID lookups, go to the replicas in this zone first (M1).
+	// recent reads and the ID lookups, go to the replicas in this zone first (DESIGN.md 9.1).
 	ClientZone string
+	// RaftStore is where the nodes keep the Raft log of their replicas (the zero value is Monstera's default, a Badger store of the node). The cluster
+	// of a test keeps it in memory unless COWBOY_TEST_RAFT_STORE names one (badger-per-node, badger-per-replica, raft-wal) to run the tests on it.
+	RaftStore monstera.RaftStoreType
 }
 
 // Cluster is a set of Monstera nodes running in this process, as in Grackle's
@@ -184,7 +187,18 @@ func StartCluster(cfg ClusterConfig) (*Cluster, error) {
 	}
 
 	nodeCfg := monstera.DefaultMonsteraNodeConfig
-	nodeCfg.UseInMemoryRaftStore = true
+	nodeCfg.RaftStore = monstera.RaftStoreInMemory
+	switch os.Getenv("COWBOY_TEST_RAFT_STORE") {
+	case "badger-per-node":
+		nodeCfg.RaftStore = monstera.RaftStoreBadgerPerNode
+	case "badger-per-replica":
+		nodeCfg.RaftStore = monstera.RaftStoreBadgerPerReplica
+	case "raft-wal":
+		nodeCfg.RaftStore = monstera.RaftStoreRaftWal
+	}
+	if cfg.RaftStore != monstera.RaftStoreBadgerPerNode {
+		nodeCfg.RaftStore = cfg.RaftStore
+	}
 	for i := 0; i < cfg.Nodes; i++ {
 		id := fmt.Sprintf("node-%d", i+1)
 		dir := filepath.Join(cl.baseDir, id)

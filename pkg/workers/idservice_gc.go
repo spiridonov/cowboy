@@ -30,7 +30,8 @@ type IdServiceGCConfig struct {
 	// 5.3). Zero means 2 days.
 	EvictAfter time.Duration
 	Interval   time.Duration
-	// PageSize is how many streams one call may evict.
+	// PageSize is how many streams one call may evict, and demote: at most corepb.MaxEvictLimit, which a call of the core cannot do more than (an
+	// update is one transaction of the store). The evictor asks again while the core says there is more.
 	PageSize int
 
 	Logger *slog.Logger
@@ -46,8 +47,8 @@ func (c *IdServiceGCConfig) defaults() {
 	if c.Interval == 0 {
 		c.Interval = time.Minute
 	}
-	if c.PageSize == 0 {
-		c.PageSize = 5000
+	if c.PageSize <= 0 || c.PageSize > corepb.MaxEvictLimit {
+		c.PageSize = corepb.MaxEvictLimit
 	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()
@@ -113,7 +114,7 @@ func (g *IdServiceGC) GCOnceStats(ctx context.Context) (evicted, demoted int, er
 
 // gcShard evicts and demotes on one shard until it has nothing more that is due.
 func (g *IdServiceGC) gcShard(ctx context.Context, shardID string) (evicted, demoted int, err error) {
-	for {
+	for ctx.Err() == nil {
 		r, err := g.cfg.IdService.EvictStreams(ctx, &corepb.EvictStreamsRequest{
 			EvictAfterNanos: int64(g.cfg.EvictAfter), ActiveAfterNanos: int64(g.cfg.ActiveAfter), Limit: int32(g.cfg.PageSize),
 		}, shardID)
@@ -126,6 +127,7 @@ func (g *IdServiceGC) gcShard(ctx context.Context, shardID string) (evicted, dem
 			return evicted, demoted, nil
 		}
 	}
+	return evicted, demoted, ctx.Err()
 }
 
 // Start runs GCOnce every Interval until Stop.

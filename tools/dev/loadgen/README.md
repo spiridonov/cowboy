@@ -13,6 +13,7 @@ It is a module of its own (`go.mod`), built into k6 next to xk6-loki by `../comp
 go test ./...                                  # the shape of the traffic is checked, not only that it runs
 go test -run xxx -bench Next ./...             # what a pod pays to make the requests: about 380 MB/s of lines a core
 go run ./cmd/tenantlimits -streams 1000000     # --tenant-stream-limit pairs that give the big tenants IdService partitions
+go build ./cmd/queryload                      # the read path's test: matrix, seed, verify, seam, lag, load (../compose/README.md, "Query load test")
 ```
 
 ## What it models, and where the numbers come from

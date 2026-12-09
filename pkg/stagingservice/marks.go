@@ -33,7 +33,7 @@ import (
 // shards adopt them, mostly near the front. Badger keeps a deleted row (a tombstone) until it compacts it away, which in a memtable that
 // nothing fills is never, and a scan that starts at the front of a block has to walk every tombstone before it reaches a live row: a
 // poll of the Ingester leaders every 100 ms, over the rows of a run of 5 minutes, took a third of a core a node long after the load
-// had gone (DESIGN.md R26). So the table keeps for each block a head (see pendingHead), and scans start at it.
+// had gone (DESIGN.md 11.3). So the table keeps for each block a head (see pendingHead), and scans start at it.
 type marksTable struct {
 	table   *honey.BinaryTable[*corepb.ObjectMarks, corepb.ObjectMarks]
 	pending *honey.SortedIndex

@@ -16,7 +16,7 @@ import (
 
 // The key bucket bits of a staging object: a key bucket is the top `bits` bits of a shard key, so a
 // staging object is a sequence of frames, one per non-empty bucket, and a key range aligned to a bucket
-// is a contiguous byte range. The bits are a property of each object (DESIGN.md D31): more bits refine
+// is a contiguous byte range. The bits are a property of each object (DESIGN.md 4.4): more bits refine
 // every bucket exactly, and objects written with different bits live side by side.
 const (
 	// DefaultKeyBucketBits is the bits of the objects a Distributor writes unless it is told otherwise.

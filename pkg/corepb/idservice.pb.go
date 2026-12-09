@@ -307,8 +307,12 @@ type ResolveStreamsRequest struct {
 	Tenant  string                 `protobuf:"bytes,1,opt,name=tenant,proto3" json:"tenant,omitempty"`
 	Streams []*StreamReg           `protobuf:"bytes,2,rep,name=streams,proto3" json:"streams,omitempty"`
 	// The partition every stream is in and the partition count the caller assumes, as in LookupStreams.
-	Partition     uint32 `protobuf:"varint,3,opt,name=partition,proto3" json:"partition,omitempty"`
-	Partitions    uint32 `protobuf:"varint,4,opt,name=partitions,proto3" json:"partitions,omitempty"`
+	Partition  uint32 `protobuf:"varint,3,opt,name=partition,proto3" json:"partition,omitempty"`
+	Partitions uint32 `protobuf:"varint,4,opt,name=partitions,proto3" json:"partitions,omitempty"`
+	// The streams are shards of a hot stream, which an Ingester makes (DESIGN.md 5.9): each has the label __stream_shard__. They are stored
+	// inactive: they have an ID and labels, and are never counted against the tenant's limit of active streams, nor refused for it. A stream
+	// that has no such label is INVALID.
+	Derived       bool `protobuf:"varint,5,opt,name=derived,proto3" json:"derived,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -369,6 +373,13 @@ func (x *ResolveStreamsRequest) GetPartitions() uint32 {
 		return x.Partitions
 	}
 	return 0
+}
+
+func (x *ResolveStreamsRequest) GetDerived() bool {
+	if x != nil {
+		return x.Derived
+	}
+	return false
 }
 
 type ResolveStreamsResponse struct {
@@ -956,14 +967,15 @@ const file_pkg_corepb_idservice_proto_rawDesc = "" +
 	"partitions\x18\x04 \x01(\rR\n" +
 	"partitions\"`\n" +
 	"\x15LookupStreamsResponse\x12G\n" +
-	"\aresults\x18\x01 \x03(\v2-.com.spiridonov.cowboy.corepb.StreamRegResultR\aresults\"\xb0\x01\n" +
+	"\aresults\x18\x01 \x03(\v2-.com.spiridonov.cowboy.corepb.StreamRegResultR\aresults\"\xca\x01\n" +
 	"\x15ResolveStreamsRequest\x12\x16\n" +
 	"\x06tenant\x18\x01 \x01(\tR\x06tenant\x12A\n" +
 	"\astreams\x18\x02 \x03(\v2'.com.spiridonov.cowboy.corepb.StreamRegR\astreams\x12\x1c\n" +
 	"\tpartition\x18\x03 \x01(\rR\tpartition\x12\x1e\n" +
 	"\n" +
 	"partitions\x18\x04 \x01(\rR\n" +
-	"partitions\"a\n" +
+	"partitions\x12\x18\n" +
+	"\aderived\x18\x05 \x01(\bR\aderived\"a\n" +
 	"\x16ResolveStreamsResponse\x12G\n" +
 	"\aresults\x18\x01 \x03(\v2-.com.spiridonov.cowboy.corepb.StreamRegResultR\aresults\"\x1b\n" +
 	"\tStreamRef\x12\x0e\n" +

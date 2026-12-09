@@ -70,17 +70,17 @@ type Config struct {
 	Bucket    objstore.Bucket
 
 	// A buffer flushes when it holds FlushBytes or is FlushInterval old. The interval is most of the time a push waits, and a push must
-	// not take longer to ack than it does today (DESIGN.md D33): the default is 250 ms. FlushBytes is 128 MiB by default, which
+	// not take longer to ack than it does today (DESIGN.md 5.1): the default is 250 ms. FlushBytes is 128 MiB by default, which
 	// DESIGN.md 8 sizes the cell with: a Distributor takes 200 MB/s there, so the interval ends first (it holds 50 MB), and the size is
 	// reached first only above 537 MB/s. A smaller size cuts the buffer sooner than the interval wherever a Distributor takes more than
 	// FlushBytes in an interval (33 MB/s at 8 MiB), which makes more objects, more registrations and, for the Ingester shards, more
-	// slice reads (DESIGN.md R2).
+	// slice reads (DESIGN.md 11.1).
 	FlushBytes    int
 	FlushInterval time.Duration
 	// ObjectsPerFlush is how many objects a cut of the buffer becomes: the streams are divided among them by key range, the top
 	// log2(ObjectsPerFlush) bits of the shard key, and they are built, PUT and registered in parallel. Each object is that many times
 	// smaller, so it is written faster, and the ack of a push is that much sooner; an Ingester shard reads only the objects that overlap
-	// its range, so with at most as many as there are shards the slice GETs do not change (DESIGN.md D34). It costs a PUT and a
+	// its range, so with at most as many as there are shards the slice GETs do not change (DESIGN.md 5.1). It costs a PUT and a
 	// registration for each object. A push is acknowledged when every object that holds a stream of it is registered. A power of two,
 	// 1 to 64 (never more than the key buckets, of which there are at least 64), 1 by default.
 	ObjectsPerFlush int
@@ -89,7 +89,10 @@ type Config struct {
 	// MaxInFlight cuts are slow together; then the buffer fills, as far as MaxBufferBytes, and further pushes are refused. The
 	// default is 4.
 	MaxInFlight int
-	// MaxBufferBytes bounds the unflushed bytes; further pushes get ErrBackpressure.
+	// MaxBufferBytes bounds the unflushed bytes; further pushes get ErrBackpressure. The default is twice FlushBytes and at least
+	// 256 MiB: the buffer is cut when it holds FlushBytes or is FlushInterval old, so a Distributor that takes more than FlushBytes in an
+	// interval (a gateway at 147 MB/s with a cut every 2 s holds 294 MB, and its pushes arrive in bursts) needs room above it, or it refuses
+	// pushes that the next cut would have taken.
 	MaxBufferBytes int
 	// MaxLineBytes is the longest accepted line.
 	MaxLineBytes int
@@ -120,7 +123,10 @@ type Config struct {
 	// BucketBits is the width of a key bucket in the staging objects this Distributor writes: the top
 	// BucketBits bits of the shard key (DESIGN.md 4.4). Zero means sharding.DefaultKeyBucketBits; New
 	// refuses a value outside sharding.MinKeyBucketBits to sharding.MaxKeyBucketBits. Every object
-	// carries its own bits, so Distributors with different values can write side by side.
+	// carries its own bits, so Distributors with different values can write side by side. The StagingService takes at most
+	// corepb.MaxObjectBuckets buckets with data in an object (an update is one transaction of the store): an object is a run of the top
+	// bits of the key, so it has at most 2^BucketBits/ObjectsPerFlush of them, and a cut with more streams than that, at more than 12 bits
+	// to an object, is refused when it is registered.
 	BucketBits int
 
 	Now    func() time.Time
@@ -150,7 +156,7 @@ func (c *Config) defaults() {
 		c.ObjectsPerFlush = 1
 	}
 	if c.MaxBufferBytes == 0 {
-		c.MaxBufferBytes = 256 << 20
+		c.MaxBufferBytes = max(256<<20, 2*c.FlushBytes)
 	}
 	if c.MaxMetaBytes == 0 {
 		c.MaxMetaBytes = 64 << 10
@@ -351,6 +357,9 @@ func (d *Distributor) Push(ctx context.Context, tenant string, streams []Stream)
 	if tenant == "" {
 		return &InvalidError{"tenant is required"}
 	}
+	if len(tenant) > corepb.MaxTenantLen {
+		return &InvalidError{fmt.Sprintf("tenant of %d bytes is longer than the %d byte limit", len(tenant), corepb.MaxTenantLen)}
+	}
 	p, err := d.prepare(tenant, streams)
 	if err != nil {
 		return err
@@ -417,6 +426,9 @@ func (d *Distributor) prepare(tenant string, streams []Stream) (*pending, error)
 		}
 		rs := byLabels[canon]
 		if rs == nil {
+			if len(canon) > corepb.MaxLabelsLen {
+				return nil, &InvalidError{fmt.Sprintf("labels of %d bytes exceed the %d byte limit: %s", len(canon), corepb.MaxLabelsLen, abbreviate(canon))}
+			}
 			rs = &reqStream{tenant: tenant, labels: canon, hash: hash, c: c, raw: raw}
 			byLabels[canon] = rs
 		}
@@ -607,14 +619,14 @@ func (d *Distributor) resolveOwn(ctx context.Context, tenant string, p *pending,
 }
 
 // maxBatchLabelBytes bounds the label bytes of one IdService request, so that a batch of long
-// label sets stays within an update's size however many streams it has.
-const maxBatchLabelBytes = 512 << 10
+// label sets stays within an update's size however many streams it has (the core refuses a request over it).
+const maxBatchLabelBytes = corepb.MaxResolveLabelBytes
 
-// batchLen is how many of the streams idx lists go into the next request: at most MaxBatch of
+// batchLen is how many of the streams idx lists go into the next request: at most MaxResolveStreams of
 // them and at most maxBatchLabelBytes of labels, but always at least one.
 func batchLen(p *pending, idx []int) int {
 	n, size := 0, 0
-	for n < len(idx) && n < corepb.MaxBatch {
+	for n < len(idx) && n < corepb.MaxResolveStreams {
 		size += len(p.streams[idx[n]].labels) + 16
 		if n > 0 && size > maxBatchLabelBytes {
 			break
@@ -753,14 +765,20 @@ func (d *Distributor) Touch(ctx context.Context) {
 		}
 		g.items = append(g.items, it)
 	}
+	// A request takes at most corepb.MaxTouchStreams streams (an update of a shard is one transaction of its store), so a shard that holds the
+	// partitions of a large tenant is sent many of them: the shards are sent theirs at once, and each shard its requests one after another, so that
+	// a thousand streams of a shard are not a thousand proposals at the same time.
 	var wg sync.WaitGroup
 	for _, g := range groups {
-		for its := g.items; len(its) > 0; {
-			n := min(len(its), corepb.MaxBatch)
-			wg.Add(1)
-			go d.touchBatch(ctx, &wg, g.shard, its[:n])
-			its = its[n:]
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for its := g.items; len(its) > 0 && ctx.Err() == nil; {
+				n := min(len(its), corepb.MaxTouchStreams)
+				d.touchBatch(ctx, g.shard, its[:n])
+				its = its[n:]
+			}
+		}()
 	}
 	wg.Wait()
 }
@@ -773,8 +791,7 @@ type touchItem struct {
 }
 
 // touchBatch reports a batch of streams to the IdService shard that holds their partitions, and forgets the ones it does not know.
-func (d *Distributor) touchBatch(ctx context.Context, wg *sync.WaitGroup, shard string, its []touchItem) {
-	defer wg.Done()
+func (d *Distributor) touchBatch(ctx context.Context, shard string, its []touchItem) {
 	req := &corepb.TouchStreamsRequest{Streams: make([]*corepb.TouchedStream, len(its))}
 	for i, it := range its {
 		req.Streams[i] = it.t
@@ -860,9 +877,9 @@ func (d *Distributor) flushNow() {
 // flush divides a cut of the buffer into ObjectsPerFlush objects by key range, builds and PUTs them in parallel, registers the ones that
 // were PUT with one RegisterObjects, and acknowledges each push when every object that holds a stream of it is registered. The objects of
 // a cut have one route in their paths (staging/<route>/<n>.cpb), so the call goes to one StagingService shard and is applied as one
-// (DESIGN.md D30, D34). Everything a cut needs is one write to the StagingService, whatever the number of Ingester shards or of objects.
+// (DESIGN.md 5.4 and 5.1). Everything a cut needs is one write to the StagingService, whatever the number of Ingester shards or of objects.
 // A push that has a stream in an object that could not be PUT fails, and the client retries it: the lines that did reach an object are
-// written again, and the duplicates are dropped when they are read (DESIGN.md D22). If the registration fails, every push of the cut
+// written again, and the duplicates are dropped when they are read (DESIGN.md 5.1). If the registration fails, every push of the cut
 // fails and the objects, which nobody knows, are deleted.
 func (d *Distributor) flush(batch []*pending, seq uint64) {
 	cutStart := time.Now()

@@ -19,7 +19,7 @@ var (
 	// cell: 135,600 (stream, push request) pairs a second, 2.67 streams in each of 50,900 requests a second, against 1.4M active
 	// streams and 2.4M lines a second. Most streams are thin (more than half see less than one line in ten seconds) and a few carry
 	// most of the lines. The chunk count hardly depends on the spread; the arrivals, and with them the stream entries of a staging
-	// object and the appends to the local store, do. Zero for the period means one entry per line (DESIGN.md R1, the worst case).
+	// object and the appends to the local store, do. Zero for the period means one entry per line (DESIGN.md 11.1, the worst case).
 	streamRateSigma = 2.5 // [prod] fitted to the arrivals
 	agentPushPeriod = 5.0 // [prod] fitted to the arrivals; seconds, a mix of agents that batch for 1 s and for 10 s or more
 
@@ -55,8 +55,8 @@ var (
 	putBandwidth        = 100e6       // [assumed] bytes/s of one PUT; only the 1 MB point is measured (see putLatency)
 	registerLatency     = 0.015       // [assumed] seconds to commit RegisterObjects on the StagingService
 	lineEntryOverhead   = 40.0        // [assumed] bytes of Go heap for one buffered line besides its text
-	cacheEntryOverhead  = 80.0        // [design] R15: 350 B per cached stream = 270 B labels + overhead
-	cacheHashEntryBytes = 13.0        // [design] R15: the cache keyed by the label hash
+	cacheEntryOverhead  = 80.0        // [design] DESIGN.md 11.1: 350 B per cached stream = 270 B labels + overhead
+	cacheHashEntryBytes = 13.0        // [design] DESIGN.md 11.1: the cache keyed by the label hash
 	touchStateBytes     = 24.0        // [assumed] per cached stream: when it was last reported
 	perRequestMemory    = 40.0 * 1024 // [assumed] goroutine stacks and gRPC buffers of one push request in flight
 	runtimeBaseBytes    = 300e6       // [assumed] Go runtime, code and fixed buffers of a Distributor
@@ -103,7 +103,7 @@ var (
 	reportBatchMarks    = 5000.0   // [code] reports one page of ReportSlicesOnce reads
 	maxReportPages      = 20.0     // [code] pages one ReportSlicesOnce call reads
 	markApplyCapacity   = 100000.0 // [assumed] marks one StagingService shard applies per second (a read-modify-write of a marks row)
-	activeWindowSeconds = 7200.0   // [design] a stream counts against its tenant's limit for 2 h after it was last seen (D13)
+	activeWindowSeconds = 7200.0   // [design] a stream counts against its tenant's limit for 2 h after it was last seen (DESIGN.md 4.2)
 	deleteLatency       = 0.03     // [assumed] seconds of one object-store DELETE (a request for one object)
 	deleteKeySeconds    = 0.001    // [assumed] seconds a delete request takes for each key after the first: 1000 keys take about a second
 	gcPageObjects       = 1000.0   // [code] StagingGCConfig.PageSize: objects the collector lists, deletes and drops at a time on a shard
@@ -127,11 +127,11 @@ var (
 	flushConcurrency     = 8.0       // [assumed] runs being built into chunks at once
 	chunkCompression     = 7.0       // [prod] raw bytes / chunk bytes: 2.2 GB/s in, 0.31 GB/s stored
 	chunkFixedBytes      = 400.0     // [assumed] a chunk's header, block index and checksums
-	chunkTargetBytes     = 2621440.0 // [design] the compressed size of the chunk a run is cut at (2.5 MiB, D35)
+	chunkTargetBytes     = 2621440.0 // [design] the compressed size of the chunk a run is cut at (2.5 MiB, DESIGN.md 5.7)
 	lokiChunkTargetBytes = 1572864.0 // [prod] Loki's target size of a compressed chunk (1.5 MiB)
 	chunkPutConcurrency  = 64.0      // [assumed] chunk PUTs in flight per shard
 	chunkPutLatency      = 0.06      // [assumed] seconds of a chunk PUT
-	localStoreCapacity   = 11000.0   // [design] R17: measured appends/s of the local store in the prototype, one writer
+	localStoreCapacity   = 11000.0   // [design] DESIGN.md 11.2: measured appends/s of the local store in the prototype, one writer
 	appendScaling        = 1.6       // [measured, macOS] how many times more appends/s the store takes with several writers on files of their own: 1.3 to 1.6 with 2 to 16 (BenchmarkAppend); most of an append's time is open, write and close in the kernel
 	recentBytesPerShard  = 2e6       // [assumed] bytes a replica reads from disk for one QueryRecent
 )
@@ -195,7 +195,7 @@ var (
 	maxPayloadBytes   = float64(1 << 20) // [code] Monstera's default update payload limit
 	resolveBatch      = 3.0              // [assumed] new streams in one ResolveStreams call
 	labelFetchBatch   = 500.0            // [assumed] streams in one GetStreams call of an Ingester worker
-	evictAfterSeconds = 2 * 86400.0      // [design] D13: a stream is stored for 2 days after it was last seen
+	evictAfterSeconds = 2 * 86400.0      // [design] DESIGN.md 4.2: a stream is stored for 2 days after it was last seen
 )
 
 // ---- Object store prices (AWS list prices, from memory; DESIGN.md 8 uses the same)

@@ -25,9 +25,9 @@ import (
 	"github.com/spiridonov/cowboy/pkg/coreapis"
 	"github.com/spiridonov/cowboy/pkg/distributor"
 	"github.com/spiridonov/cowboy/pkg/limits"
+	"github.com/spiridonov/cowboy/pkg/lokiquery"
 	"github.com/spiridonov/cowboy/pkg/nodestore"
 	"github.com/spiridonov/cowboy/pkg/objstore"
-	"github.com/spiridonov/cowboy/pkg/querier"
 	"github.com/spiridonov/cowboy/pkg/server/loki"
 	"github.com/spiridonov/cowboy/pkg/sharding"
 	"github.com/spiridonov/cowboy/pkg/topology"
@@ -59,11 +59,11 @@ type Config struct {
 
 	IngesterShards int // power of two, at most 4096, default 4
 	IndexerShards  int // power of two, default 2
-	// StagingShards is the number of StagingService shards, a power of two (DESIGN.md D30). Zero means 2, the prototype default,
+	// StagingShards is the number of StagingService shards, a power of two (DESIGN.md 5.4). Zero means 2, the prototype default,
 	// so that every run exercises the fan-out of the workers over the shards; one is valid. It is used where the shards are
 	// created (the nonclustered system, the in-process cluster); a gateway and a node read the layout from the cluster config.
 	StagingShards int
-	// IdServiceShards is the number of IdService shards, a power of two (DESIGN.md D28). Zero means 2, the prototype default, so that every
+	// IdServiceShards is the number of IdService shards, a power of two (DESIGN.md 5.3). Zero means 2, the prototype default, so that every
 	// run exercises the routing by partition; one is valid. Like StagingShards it is used where the shards are created (the nonclustered
 	// system, the in-process cluster); a gateway and a node read the layout from the cluster config.
 	IdServiceShards int
@@ -87,6 +87,9 @@ type Config struct {
 	IdGC      workers.IdServiceGCConfig
 
 	Logger *slog.Logger
+
+	// Query is the configuration of the query side (Loki's); nil means Loki's defaults (lokiquery.DefaultConfig).
+	Query *lokiquery.Config
 
 	// replicaWorkers hosts the worker of every Ingester replica in this process; copies of the Config share it
 	replicaWorkers *ReplicaWorkers
@@ -239,8 +242,9 @@ type System struct {
 	StagingGC     *workers.StagingGC
 	IdGC          *workers.IdServiceGC
 	Distributor   *distributor.Distributor
-	Querier       *querier.Querier
-	Handler       http.Handler
+	// Query is the query side: Loki's query frontend and querier over the Indexer, the bucket and the Ingesters.
+	Query   *lokiquery.Engine
+	Handler http.Handler
 	// Cluster is set in clustered mode.
 	Cluster *Cluster
 
@@ -359,11 +363,15 @@ func assemble(cfg Config, c clients, cl *Cluster) (*System, error) {
 		Ingester: c.ing, Indexer: c.idx, Cluster: cl, cfg: cfg,
 		StagingGC: workers.NewStagingGC(sg), IdGC: workers.NewIdServiceGC(ig), Distributor: dist,
 	}
-	s.Querier = querier.New(querier.Config{
-		Recent:  querier.NewRecent(c.ing, c.ingLayout),
-		Indexer: c.idx, Bucket: cfg.Bucket,
-	})
-	s.Handler = loki.NewServer(s.Distributor, s.Querier).Routes()
+	qc := lokiquery.DefaultConfig()
+	if cfg.Query != nil {
+		qc = *cfg.Query
+	}
+	s.Query, err = lokiquery.NewEngine(qc, cfg.Bucket, c.idx, lokiquery.NewRecent(c.ing, c.ingLayout), lokiquery.GoKitLogger(cfg.Logger), nil)
+	if err != nil {
+		return nil, fmt.Errorf("cowboy: query: %w", err)
+	}
+	s.Handler = loki.NewServer(s.Distributor, s.Query.Handler()).Routes()
 	return s, nil
 }
 
@@ -383,6 +391,7 @@ func (s *System) Start(ctx context.Context) error {
 
 // Stop flushes the Distributor, stops the workers and, in clustered mode, the cluster.
 func (s *System) Stop() {
+	s.Query.Stop()
 	s.Distributor.Close()
 	s.StagingGC.Stop()
 	s.IdGC.Stop()

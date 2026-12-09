@@ -700,6 +700,31 @@ func (a *CowboyIngesterCoreAdapter) Update(index uint64, rpcReqBytes []byte, log
 			}
 			rpcResp.Data = methodRespBytes
 		}
+	case 13:
+		rpcMethodsTotal.WithLabelValues(a.nodeId, "CowboyIngester", "SetStreamShards", a.shardId, a.replicaId).Inc()
+		defer measureSince(rpcMethodDuration.WithLabelValues(a.nodeId, "CowboyIngester", "SetStreamShards", a.shardId, a.replicaId), t1)
+
+		methodReq := corepb.SetStreamShardsRequest{}
+		err := methodReq.UnmarshalBinary(rpcReq.Data)
+		if err != nil {
+			return nil, err
+		}
+		methodResp, err := a.cowboyIngesterCore.SetStreamShards(&SetStreamShardsRequest{
+			Index:   index,
+			Now:     rpcReq.Now,
+			Payload: &methodReq,
+		}, log)
+		if err != nil {
+			return nil, err
+		}
+		rpcResp.Error = methodResp.ApplicationError
+		if methodResp.Payload != nil {
+			methodRespBytes, err := methodResp.Payload.MarshalBinary()
+			if err != nil {
+				return nil, err
+			}
+			rpcResp.Data = methodRespBytes
+		}
 	default:
 		return nil, fmt.Errorf("no matching handlers")
 	}

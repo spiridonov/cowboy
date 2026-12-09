@@ -543,13 +543,13 @@ func TestStreamsTable(t *testing.T) {
 		all := rows()
 		require.Len(t, all, 7)
 
-		n, err := table.DeleteThrough(txn, 0)
+		n, err := table.DeleteThrough(txn, 0, math.MaxInt)
 		require.NoError(t, err)
 		require.Zero(t, n, "nothing is at or below 0")
 		require.Equal(t, all, rows())
 
 		for _, prefix := range []uint64{1, 3, 3, 6, 8} {
-			n, err := table.DeleteThrough(txn, prefix)
+			n, err := table.DeleteThrough(txn, prefix, math.MaxInt)
 			require.NoError(t, err)
 			var want []streamRow
 			for _, r := range all {
@@ -563,7 +563,7 @@ func TestStreamsTable(t *testing.T) {
 			require.Equal(t, byThroughKey(want), index(), "prefix %d", prefix)
 		}
 		require.Equal(t, []streamRow{{"a", 6, 9}}, rows())
-		n, err = table.DeleteThrough(txn, math.MaxUint64)
+		n, err = table.DeleteThrough(txn, math.MaxUint64, math.MaxInt)
 		require.NoError(t, err)
 		require.Equal(t, 1, n)
 		require.Empty(t, rows())
@@ -580,7 +580,7 @@ func TestStreamsTable(t *testing.T) {
 			prefix uint64
 			want   int
 		}{{0, 0}, {1, 1}, {1, 0}, {2, 2}, {4, 1}, {4, 0}, {5, 1}, {5, 0}} {
-			n, err := table.DeleteThrough(txn, step.prefix)
+			n, err := table.DeleteThrough(txn, step.prefix, math.MaxInt)
 			require.NoError(t, err)
 			require.Equal(t, step.want, n, "prefix %d", step.prefix)
 		}

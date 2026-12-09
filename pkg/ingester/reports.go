@@ -212,11 +212,31 @@ func (t *reportsTable) ListAfter(txn *store.Txn, afterID uint64, limit int) ([]*
 // that a purged slice's report names and another slice holds or another purged slice's report
 // names. That is a snapshot of another design, or the halves of a split that numbered their
 // slices on their own and are now merged, which is not designed (DESIGN.md, Q16).
-func (t *reportsTable) reconcile(txn *store.Txn, slices *slicesTable, next uint64, merge bool) error {
-	reports, err := t.table.ListAll(txn, []byte{})
+//
+// It writes a row for each report that is of a slice that is gone (the path of its object), and a thousand reports may be
+// owed, so it goes by reconcileChunk reports at a time, each of them in a transaction of its own: the rows it writes are the same
+// whatever the places where it commits.
+func (t *reportsTable) reconcile(s *store.BadgerStore, slices *slicesTable, next uint64, merge bool) error {
+	view := s.View()
+	reports, err := t.table.ListAll(view, []byte{})
+	view.Discard()
 	if err != nil {
 		return err
 	}
+	for lo := 0; lo < len(reports); lo += reconcileChunk {
+		if err := t.reconcileChunk(s, slices, next, merge, reports[lo:min(lo+reconcileChunk, len(reports))]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// reconcileChunk is how many reports one transaction of a restore reconciles: each writes a path of at most corepb.MaxPathLen bytes.
+const reconcileChunk = 2000
+
+func (t *reportsTable) reconcileChunk(s *store.BadgerStore, slices *slicesTable, next uint64, merge bool, reports []*corepb.Report) error {
+	txn := s.Update()
+	defer txn.Discard()
 	for _, report := range reports {
 		seq := reportSeq(report.Id)
 		if seq >= next {
@@ -244,7 +264,7 @@ func (t *reportsTable) reconcile(txn *store.Txn, slices *slicesTable, next uint6
 			}
 		}
 	}
-	return nil
+	return txn.Commit()
 }
 
 // rememberPurged makes the object of a report of a slice that is gone known again, as it was

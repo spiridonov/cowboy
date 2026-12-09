@@ -507,11 +507,11 @@ func TestIdServiceRequestsAreBoundedByLabelBytes(t *testing.T) {
 
 	small := &pending{}
 	var all []int
-	for i := 0; i < corepb.MaxBatch+10; i++ {
+	for i := 0; i < corepb.MaxResolveStreams+10; i++ {
 		small.streams = append(small.streams, reqStream{labels: `{a="b"}`})
 		all = append(all, i)
 	}
-	require.Equal(t, corepb.MaxBatch, batchLen(small, all), "and small ones are bounded by the count")
+	require.Equal(t, corepb.MaxResolveStreams, batchLen(small, all), "and small ones are bounded by the count")
 }
 
 // bucketsOf is the buckets the streams of a push must land in, from the IdService's IDs and the bits.
@@ -700,7 +700,7 @@ func TestBucketsFollowTheTenantsSliceOfTheKeys(t *testing.T) {
 func TestDefaultsKeepAPushWithinTodaysAckLatency(t *testing.T) {
 	var c Config
 	c.defaults()
-	// the buffer is most of what a push waits for, and a push may not be acknowledged more slowly than it is today (DESIGN.md D33)
+	// the buffer is most of what a push waits for, and a push may not be acknowledged more slowly than it is today (DESIGN.md 5.1)
 	require.Equal(t, 250*time.Millisecond, c.FlushInterval)
 	require.Equal(t, 4, c.MaxInFlight)
 }
@@ -786,7 +786,7 @@ func TestCloseWaitsForTheObjectsBeingWritten(t *testing.T) {
 	require.Equal(t, 1, f.objects(t))
 }
 
-// ---- a cut of the buffer in several objects (DESIGN.md D34)
+// ---- a cut of the buffer in several objects (DESIGN.md 5.1)
 
 // partOf is the object of a cut that a stream with these labels goes to, of k: the top bits of its shard key.
 func partOf(tenant string, l map[string]string, k int) int {
@@ -863,7 +863,7 @@ func TestOneObjectPerCutIsOneRegistrationInARoutedPath(t *testing.T) {
 	require.EqualValues(t, 1, f.stg.registers.Load())
 }
 
-// The objects of a cut are one call to one StagingService shard, because they have one route in their paths (DESIGN.md D30, D34), and
+// The objects of a cut are one call to one StagingService shard, because they have one route in their paths (DESIGN.md 5.4 and 5.1), and
 // the objects of two cuts have two.
 func TestTheObjectsOfACutAreOneRegistrationToOneShard(t *testing.T) {
 	f := newFixture(t, func(c *Config) { c.ObjectsPerFlush = 4 })
@@ -1084,13 +1084,30 @@ func (b *barrierBucket) Put(ctx context.Context, k string, d []byte) error {
 
 // The default size at which a buffer is cut is the 128 MiB that DESIGN.md 8 sizes the cell with. A smaller one cuts more often than the
 // interval wherever a Distributor takes more than that in an interval, and each cut is an object, a registration and a read of the slice
-// of every Ingester shard that overlaps it (DESIGN.md R2).
+// of every Ingester shard that overlaps it (DESIGN.md 11.1).
 func TestTheDefaultCutIs128MiB(t *testing.T) {
 	d := mustNew(t, Config{IdService: newIdService(t, idservice.Config{}), Staging: newStagingService(t), Bucket: objstore.NewMemory()})
 	defer d.Close()
 	require.EqualValues(t, 128<<20, d.cfg.FlushBytes)
 	require.EqualValues(t, DefaultFlushBytes, d.cfg.FlushBytes)
 	require.EqualValues(t, 250*time.Millisecond, d.cfg.FlushInterval)
+}
+
+// The buffer holds at least what two cuts hold: a Distributor with a larger FlushBytes (a cut every 2 s at 147 MB/s is 294 MB) would
+// otherwise refuse the pushes of the bursts that the next cut takes, which a 256 MiB buffer did at 5 GB/s with 512 MiB cuts.
+func TestTheBufferHoldsTwoCuts(t *testing.T) {
+	for _, tc := range []struct{ flush, want int }{
+		{0, 256 << 20},       // the default 128 MiB cut: 256 MiB, as before
+		{1 << 10, 256 << 20}, // a small cut does not shrink the buffer
+		{512 << 20, 1 << 30},
+	} {
+		c := Config{FlushBytes: tc.flush}
+		c.defaults()
+		require.EqualValues(t, tc.want, c.MaxBufferBytes, "FlushBytes %d", tc.flush)
+	}
+	c := Config{FlushBytes: 512 << 20, MaxBufferBytes: 100}
+	c.defaults()
+	require.EqualValues(t, 100, c.MaxBufferBytes, "a value that is set is kept")
 }
 
 // A buffer is cut when it holds FlushBytes, whatever its interval: a push that fills it is acknowledged long before the interval ends,
@@ -1141,7 +1158,7 @@ func TestMetricsShowTheCacheTheIdServiceAndTheCut(t *testing.T) {
 
 // Pushes that need a stream nobody has the ID of yet ask the IdService once, not once each: the first looks it up and creates it, the others
 // wait for it and find it in the cache. Without that, a cold cache under many concurrent pushes turns into one resolve (an update of a Raft
-// group) for every push, they queue for seconds, and more pushes come in meanwhile (DESIGN.md R27).
+// group) for every push, they queue for seconds, and more pushes come in meanwhile (DESIGN.md 5.1).
 func TestPushesThatNeedTheSameNewStreamAskTheIdServiceOnce(t *testing.T) {
 	f := newFixture(t, nil)
 	gate := make(chan struct{})

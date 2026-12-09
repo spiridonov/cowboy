@@ -14,7 +14,7 @@ import (
 	"github.com/spiridonov/cowboy/pkg/sharding"
 )
 
-// The IdService is sharded by tenant partition (DESIGN.md D28). A tenant with a limit above PartitionStreams has several partitions, which are
+// The IdService is sharded by tenant partition (DESIGN.md 5.3). A tenant with a limit above PartitionStreams has several partitions, which are
 // routed by a hash of (tenant, partition) to the shards, so its streams are registered on several of them; a tenant of one partition is on one.
 
 const (

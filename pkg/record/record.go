@@ -4,22 +4,26 @@
 //
 //	record := form(byte) count(uvarint) plainLen(uvarint) bodyLen(uvarint) crc32c(body)(u32, big endian) body
 //	plain  := { tsDelta(zigzag varint) lineLen(uvarint) line [metaLen(uvarint) meta] }*count    tsDelta is from the previous entry, the first from 0
-//	body   := plain (form 0), or plain compressed with snappy (form 1: bodyLen is the compressed length and plainLen the length of plain)
+//	body   := plain (form 0), or plain compressed (form 1 with snappy, form 2 with zstd: bodyLen is the compressed length and plainLen the length of plain)
 //
 // Bit 2 of the form says that the entries carry structured metadata, packed (package structmeta): a length and the bytes after the line of each
-// entry, 0 for a line that has none. A body is compressed when that makes it smaller. The compression is snappy, the compression of the chunk the
-// lines end up in, so what a record takes is about what its lines will take in a chunk (Cost), and it takes about half of the CPU of zstd's
-// fastest level, both ways.
+// entry, 0 for a line that has none. A body is compressed when that makes it smaller. The compression is zstd's fastest level: a record is the
+// lines of one stream in one staging object, a few lines of a thin stream, and zstd takes 28% less than snappy of them (0.36 of the plain bytes
+// against 0.50 on the realistic load, for about twice the CPU), which is 28% less for every replica to write and for the objects to hold. A
+// record that snappy compressed (form 1, written by an earlier version) is still read, and a chunk is snappy, as Loki's are: what a record takes is
+// about what its lines will take in a chunk (Cost), to within a third.
 package record
 
 import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"runtime"
 	"sync"
 	"unsafe"
 
 	"github.com/golang/snappy"
+	"github.com/klauspost/compress/zstd"
 )
 
 // Entry is one log line: its time in Unix nanoseconds, the line, and its structured metadata in the packed form of package structmeta
@@ -34,7 +38,8 @@ type Entry struct {
 // The forms a body is stored in.
 const (
 	FormPlain  byte = 0 // the entries, as they are
-	FormSnappy byte = 1 // the entries, compressed with snappy
+	FormSnappy byte = 1 // the entries, compressed with snappy (read, no longer written)
+	FormZstd   byte = 2 // the entries, compressed with zstd's fastest level
 	// FormMeta is a bit of the form: the entries carry structured metadata.
 	FormMeta byte = 4
 )
@@ -59,14 +64,24 @@ type Record struct {
 	Sum      uint32
 }
 
-// Cost is what the record's lines take in a chunk, as nearly as it can be told from the record alone: what its body takes (a chunk is snappy
-// too). It is the same on every replica, which is what the size of a run (localstore) needs.
-func (r Record) Cost() int64 {
-	if r.Form&^FormMeta == FormSnappy {
-		return int64(len(r.Body))
+// Cost is what the record's lines take in a chunk, as nearly as it can be told from the record alone, which is what the size of a run (localstore)
+// needs: the same on every replica. A chunk is snappy, which makes of a log what zstd makes of it and half as much again (1.4 times of the lines of
+// thin streams and 1.7 of the blocks of thick ones, on the realistic load), so a zstd body counts for one and a half times its bytes, and no more than
+// the lines themselves.
+func (r Record) Cost() int64 { return costOf(r.Form, uint64(len(r.Body)), r.PlainLen) }
+
+func costOf(form byte, body, plain uint64) int64 {
+	switch form &^ FormMeta {
+	case FormZstd:
+		return max(1, int64(min(plain, body+body/2)))
+	case FormSnappy:
+		return max(1, int64(body))
 	}
-	return int64(r.PlainLen)
+	return max(1, int64(plain))
 }
+
+// Compressed says whether the body is compressed: the buffer that Entries decodes it into is PlainLen long.
+func (r Record) Compressed() bool { return r.Form&^FormMeta != FormPlain }
 
 // Parse reads one record from the front of b and returns it with its length. ErrShort means b ends inside the record. The checksum is not
 // checked (Check), because the one place that reads a record in volume, a replica that keeps it, has no use for the lines.
@@ -93,7 +108,7 @@ func Parse(b []byte) (Record, int, error) {
 	r.Sum = binary.BigEndian.Uint32(b[off:])
 	off += 4
 	r.Body = b[off : off+int(bodyLen)]
-	if base := r.Form &^ FormMeta; (base != FormPlain && base != FormSnappy) || r.PlainLen > MaxPlainLen || (base == FormPlain && r.PlainLen != bodyLen) {
+	if base := r.Form &^ FormMeta; (base != FormPlain && base != FormSnappy && base != FormZstd) || r.PlainLen > MaxPlainLen || (base == FormPlain && r.PlainLen != bodyLen) {
 		return Record{}, 0, ErrCorrupt
 	}
 	return r, off + int(bodyLen), nil
@@ -115,7 +130,7 @@ func (r Record) Entries() ([]Entry, error) {
 		return nil, err
 	}
 	var buf []byte
-	if r.Form&^FormMeta == FormSnappy {
+	if r.Compressed() {
 		buf = make([]byte, r.PlainLen)
 	}
 	return r.AppendEntries(make([]Entry, 0, r.Count), buf)
@@ -127,8 +142,13 @@ func (r Record) Valid() error {
 	if r.Count > r.PlainLen/2 {
 		return ErrCorrupt
 	}
-	if r.Form&^FormMeta == FormSnappy {
+	switch r.Form &^ FormMeta {
+	case FormSnappy:
 		if n, err := snappy.DecodedLen(r.Body); err != nil || uint64(n) != r.PlainLen {
+			return ErrCorrupt
+		}
+	case FormZstd:
+		if !zstdFits(r.Body, r.PlainLen) {
 			return ErrCorrupt
 		}
 	}
@@ -140,12 +160,21 @@ func (r Record) Valid() error {
 // reads many records takes one buffer, and one slice of entries, for all of them.
 func (r Record) AppendEntries(dst []Entry, buf []byte) ([]Entry, error) {
 	b := r.Body
-	if r.Form&^FormMeta == FormSnappy {
+	switch r.Form &^ FormMeta {
+	case FormSnappy:
 		if n, err := snappy.DecodedLen(r.Body); err != nil || uint64(n) != r.PlainLen || uint64(len(buf)) < r.PlainLen {
 			return dst, ErrCorrupt
 		}
 		var err error
 		if b, err = snappy.Decode(buf[:r.PlainLen], r.Body); err != nil {
+			return dst, ErrCorrupt
+		}
+	case FormZstd:
+		if !zstdFits(r.Body, r.PlainLen) || uint64(len(buf)) < r.PlainLen {
+			return dst, ErrCorrupt
+		}
+		var err error
+		if b, err = zstdDecoder().DecodeAll(r.Body, buf[:0]); err != nil || uint64(len(b)) != r.PlainLen {
 			return dst, ErrCorrupt
 		}
 	}
@@ -234,19 +263,72 @@ func (e *Encoder) Append(dst []byte, es []Entry) (out []byte, plainLen int, cost
 // the body if that makes it smaller.
 func (e *Encoder) AppendPlain(dst []byte, count int, plain []byte, meta byte) (out []byte, plainLen int, cost int64) {
 	form, body := FormPlain|meta, plain
-	if need := snappy.MaxEncodedLen(len(plain)); cap(e.comp) < need {
-		e.comp = make([]byte, need)
-	}
-	z := snappy.Encode(e.comp[:cap(e.comp)], plain)
-	cost = int64(len(plain))
+	z := zstdEncoder().EncodeAll(plain, e.comp[:0])
+	e.comp = z
 	if len(z) < len(plain) {
-		form, body = FormSnappy|meta, z
-		cost = int64(len(z))
+		form, body = FormZstd|meta, z
 	}
+	cost = costOf(form, uint64(len(body)), uint64(len(plain)))
 	dst = append(dst, form)
 	dst = binary.AppendUvarint(dst, uint64(count))
 	dst = binary.AppendUvarint(dst, uint64(len(plain)))
 	dst = binary.AppendUvarint(dst, uint64(len(body)))
 	dst = binary.BigEndian.AppendUint32(dst, crc32.Checksum(body, castagnoli))
-	return append(dst, body...), len(plain), max(cost, 1)
+	return append(dst, body...), len(plain), cost
+}
+
+// The zstd coder and decoder are shared by every goroutine (EncodeAll and DecodeAll are safe for it, up to as many at a time as there are
+// processors, and wait beyond that). The window is a megabyte: a record is the lines of one stream in one object, and one of more than that is
+// one of a stream that is thick, whose lines repeat within a block. The checksum is not written, a record has its own.
+var (
+	zstdEncoder = sync.OnceValue(func() *zstd.Encoder {
+		e, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(runtime.GOMAXPROCS(0)),
+			zstd.WithEncoderCRC(false), zstd.WithWindowSize(1<<20))
+		if err != nil {
+			panic("record: " + err.Error())
+		}
+		return e
+	})
+	zstdDecoder = sync.OnceValue(func() *zstd.Decoder {
+		d, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(runtime.GOMAXPROCS(0)), zstd.WithDecoderMaxMemory(MaxPlainLen))
+		if err != nil {
+			panic("record: " + err.Error())
+		}
+		return d
+	})
+)
+
+// zstdFits says whether a zstd frame is one that decodes to plain bytes, as far as its header can tell before anything is allocated: it says the
+// length (RFC 8878, 3.1.1.1), which the encoder writes for a frame it makes in one piece (EncodeAll) but not for a frame of less than 256 bytes,
+// which has no room for it, so a short one is taken on the length of its record. The header is read here, not by the library's Header, which
+// allocates.
+func zstdFits(body []byte, plain uint64) bool {
+	if len(body) < 5 || binary.LittleEndian.Uint32(body) != 0xFD2FB528 {
+		return false
+	}
+	d := body[4]
+	single := d&0x20 != 0
+	off := 5
+	if !single {
+		off++ // the window descriptor
+	}
+	off += [4]int{0, 1, 2, 4}[d&3] // the dictionary ID
+	size := [4]int{0, 2, 4, 8}[d>>6]
+	if size == 0 && single {
+		size = 1
+	}
+	if size == 0 {
+		return plain < 256
+	}
+	if len(body) < off+size {
+		return false
+	}
+	var v uint64
+	for i := size - 1; i >= 0; i-- {
+		v = v<<8 | uint64(body[off+i])
+	}
+	if size == 2 {
+		v += 256
+	}
+	return v == plain
 }

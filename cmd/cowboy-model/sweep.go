@@ -74,10 +74,10 @@ var sweeps = []sweep{
 		{"2h 2.5MiB", both(hours(2), mib(2.5))}, {"2h 5MiB", both(hours(2), mib(5))}, {"4h 2.5MiB", both(hours(4), mib(2.5))},
 		{"6h 2.5MiB", both(hours(6), mib(2.5))}, {"12h 2.5MiB", both(hours(12), mib(2.5))}, {"12h 5MiB", both(hours(12), mib(5))},
 	}},
-	{"distributor-flush-interval", "how long a push waits in the Distributor's buffer: the ack latency against the number of staging objects (D33).", []variant{
+	{"distributor-flush-interval", "how long a push waits in the Distributor's buffer: the ack latency against the number of staging objects (DESIGN.md 5.1).", []variant{
 		{"100ms", interval(100)}, {"200ms", interval(200)}, {"250ms", interval(250)}, {"300ms", interval(300)}, {"500ms", interval(500)}, {"1s", interval(1000)},
 	}},
-	{"objects-per-flush", "how many objects a Distributor cuts each buffer into, by key range, and writes in parallel (D34).", []variant{
+	{"objects-per-flush", "how many objects a Distributor cuts each buffer into, by key range, and writes in parallel (DESIGN.md 5.1).", []variant{
 		{"1", objects(1)}, {"2", objects(2)}, {"4", objects(4)}, {"8", objects(8)}, {"16", objects(16)}, {"32", objects(32)},
 	}},
 	{"flush-spread", "how long after a run closes it may be written (a delay from the stream ID, not in the design; the chunk is the same).", []variant{
@@ -92,7 +92,7 @@ var sweeps = []sweep{
 	{"touch-granularity", "how often a Distributor reports a stream it keeps seeing to the IdService (the cache time plus this must stay below the active window of 2 h).", []variant{
 		{"1m", touches(1)}, {"5m", touches(5)}, {"10m", touches(10)}, {"15m", touches(15)}, {"30m", touches(30)}, {"45m", touches(45)},
 	}},
-	{"idservice-shards", "the number of IdService shards (D28): the touches, lookups, resolves and stored rows are divided between them.", []variant{
+	{"idservice-shards", "the number of IdService shards (DESIGN.md 5.3): the touches, lookups, resolves and stored rows are divided between them.", []variant{
 		{"1", idShards(1)}, {"2", idShards(2)}, {"4", idShards(4)}, {"8", idShards(8)}, {"16", idShards(16)}, {"32", idShards(32)},
 	}},
 	{"ingester-shards", "the number of Ingester shards, with as many replicas per node as the profile has.", []variant{

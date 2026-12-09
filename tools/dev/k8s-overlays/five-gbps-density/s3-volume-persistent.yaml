@@ -1,0 +1,50 @@
+# The volume servers of the object store with claims that outlive their pods. In ../five-gbps (s3-scaled.yaml) the volume servers are a
+# Deployment whose volumes are ephemeral claims: a pod that is killed from outside the test (the 5 GB/s ladder lost one at 20:57:54 with no reason
+# in the events) takes its volumes, and the staging objects in them, and every shard that needs one of them stops for good (DESIGN.md 11.2).
+# Here they are a StatefulSet with claims of their own: a pod that is killed comes back to the same volumes, and the objects are readable again
+# when the volume server has registered its volumes with the master. down.sh deletes the claims (d1-cowboy-s3-volume-N and d2-...).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cowboy-s3-volume
+  labels: {app: cowboy-s3-volume, app.kubernetes.io/part-of: cowboy-dev}
+spec:
+  replicas: 16
+  serviceName: cowboy-s3-backend
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: cowboy-s3-volume}
+  template:
+    metadata:
+      labels: {app: cowboy-s3-volume, app.kubernetes.io/part-of: cowboy-dev}
+      annotations: {karpenter.sh/do-not-disrupt: "true"}
+    spec:
+      securityContext: {runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+      topologySpreadConstraints:
+        - {maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, labelSelector: {matchLabels: {app: cowboy-s3-volume}}}
+      containers:
+        - name: volume
+          image: chrislusf/seaweedfs:4.56
+          args: [volume, "-mserver=cowboy-s3-backend:9333", "-dir=/d1,/d2", -max=0, -port=8080, "-ip=$(POD_IP)"]
+          env: [{name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}]
+          ports: [{name: volume, containerPort: 8080}]
+          readinessProbe:
+            tcpSocket: {port: 8080}
+            periodSeconds: 3
+          resources: {requests: {cpu: "4", memory: 2Gi}, limits: {memory: 8Gi}}
+          volumeMounts: [{name: d1, mountPath: /d1}, {name: d2, mountPath: /d2}]
+  volumeClaimTemplates:
+    - metadata:
+        name: d1
+        labels: {app.kubernetes.io/part-of: cowboy-dev}
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: faster-dont-retain
+        resources: {requests: {storage: 400Gi}}
+    - metadata:
+        name: d2
+        labels: {app.kubernetes.io/part-of: cowboy-dev}
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: faster-dont-retain
+        resources: {requests: {storage: 400Gi}}

@@ -126,9 +126,9 @@ func reportInputs(w io.Writer, m *Model) {
 	t.row("IdService shards", fmt.Sprint(in.IdServiceShards), "by tenant partition (5.3); what the report gives for the IdService is one shard's, the partitions spread evenly")
 	t.row("flush", fmt.Sprintf("run cut at a chunk of %s or %s", fb(in.ChunkTargetBytes), dur(in.FlushMaxAge)), fmt.Sprintf("local retain %s, retention %d days", dur(in.LocalRetain), in.RetentionDays))
 	t.row("loops", fmt.Sprintf("sync %s, flush %s, report %s", dur(in.SyncInterval), dur(in.FlushInterval), dur(in.ReportInterval)), fmt.Sprintf("tick %s, GC %s, staging GC %s", dur(in.TickInterval), dur(in.GCInterval), dur(in.StagingGC)))
-	t.row("leader workers (M2)", onoff(in.LeaderWorkersNative, "native: leader's work once per shard", fmt.Sprintf("no: every replica repeats it, x%d", in.Replication)), "")
+	t.row("leader workers (DESIGN.md 9.2)", onoff(in.LeaderWorkersNative, "native: leader's work once per shard", fmt.Sprintf("no: every replica repeats it, x%d", in.Replication)), "")
 	t.row("slice listing", onoff(in.IncrementalSliceList, "incremental", "full list of unfinalized slices every sync"), "")
-	t.row("Distributor cache", onoff(in.DistributorCacheByHash, "keyed by hash (R15 fix)", "keyed by label string"), "")
+	t.row("Distributor cache", onoff(in.DistributorCacheByHash, "keyed by hash (DESIGN.md 11.1 fix)", "keyed by label string"), "")
 	t.row("slice fetch", onoff(in.NodeCoalescedFetch, "one range GET per node", "one range GET per replica"), "")
 	t.flush()
 }
@@ -417,10 +417,10 @@ func findings(m *Model) []string {
 	p, s := m.Peak, m.Sust
 
 	if x := p.Dist.AckAvg; x > todayAckMean {
-		warn("Push ack: %s on average at the peak, more than today's %s: the buffer is %s and a PUT takes %s (D33).", fd(x), fd(todayAckMean), dur(in.DistributorFlushInterval), fd(p.Dist.PutSec))
+		warn("Push ack: %s on average at the peak, more than today's %s: the buffer is %s and a PUT takes %s (DESIGN.md 5.1).", fd(x), fd(todayAckMean), dur(in.DistributorFlushInterval), fd(p.Dist.PutSec))
 	}
 	if x := p.Dist.AckMax; x > todayAckWorst {
-		warn("Push ack: %s at worst at the peak, more than the %s that 99.99%% of pushes take today (D33).", fd(x), fd(todayAckWorst))
+		warn("Push ack: %s at worst at the peak, more than the %s that 99.99%% of pushes take today (DESIGN.md 5.1).", fd(x), fd(todayAckWorst))
 	}
 	if x := p.Ids.RaftEntries; x > warnRaftEntries {
 		warn("IdService: %s Raft entries/s on a shard of %d (limit %s). Touches dominate: every Distributor reports every stream.", fr(x), in.IdServiceShards, fr(warnRaftEntries))
@@ -482,7 +482,7 @@ func findings(m *Model) []string {
 		warn("Ingester: a replica can fetch and append slices at %s (%d fetches at once, a GET of %s each, and the store's appends) and its shard adopts them at %s: the replicas fall behind, and a pushed line is visible later and later.", fr(x), max(1, in.DownloadConcurrency), fd(getLatency), fr(p.Ing.SlicesShard))
 	}
 	if x := p.Ing.Appends; x > p.Ing.StoreCapacity {
-		warn("Ingester: %s local-store appends/s per replica, past the %s the prototype measured with %d writers (R17).", fr(x), fr(p.Ing.StoreCapacity), max(1, in.AppendConcurrency))
+		warn("Ingester: %s local-store appends/s per replica, past the %s the prototype measured with %d writers (DESIGN.md 11.2).", fr(x), fr(p.Ing.StoreCapacity), max(1, in.AppendConcurrency))
 	}
 	if x := s.Ing.DiskNode; x > warnDiskPerNode {
 		warn("Ingester: %s of disk per node (limit %s).", fb(x), fb(warnDiskPerNode))

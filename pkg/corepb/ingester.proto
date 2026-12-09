@@ -71,8 +71,11 @@ message TickResponse {
 // lines of those slices, has written the lines of every stream in them to chunks, and the Indexer knows the chunks. The core
 // finalizes the slices up to seq, in order, and owes the StagingService a `flushed` mark for each. It cannot tell which replica
 // holds what, so the caller must not name a slice it does not hold. Idempotent and monotone: a repeated or smaller seq finalizes
-// nothing. It also deletes the stream progress rows that the finalized slices have reached: every row whose `through` is at
-// most the finalized prefix, the number before the first slice that is not finalized (or the last number, if all are).
+// nothing. It also deletes the stream progress rows that the finalized slices have reached: the rows whose `through` is at
+// most the finalized prefix, the number before the first slice that is not finalized (or the last number, if all are), the
+// lowest numbers first and at most MaxRowsDeleted of them in a call (an update is one transaction of the store, and a shard that
+// was behind has caught up with far more rows than a transaction takes). The response says how many it deleted; if that is
+// MaxRowsDeleted, a call with the same seq deletes the next ones.
 message FinalizeThroughRequest {
   uint64 seq = 1;
 }
@@ -80,6 +83,8 @@ message FinalizeThroughRequest {
 message FinalizeThroughResponse {
   // How many slices were finalized by this call.
   int32 finalized = 1;
+  // How many stream progress rows were deleted by this call: MaxRowsDeleted at most.
+  int32 rows_deleted = 2;
 }
 
 // GetProgress returns how far the numbering of slices has gone.
@@ -146,6 +151,9 @@ message QueryRecentRequest {
   bytes cursor = 5;
   // The most bytes of lines in a page; zero means the default of 4 MiB.
   int32 max_bytes = 6;
+  // Only the streams whose ID is from min_id to max_id, both included, as in SelectChunksRequest. Both zero means every stream.
+  uint64 min_id = 7;
+  uint64 max_id = 8;
 }
 
 message RecentEntry {
@@ -168,7 +176,8 @@ message QueryRecentResponse {
   bytes next_cursor = 2;
 }
 
-// RunGC purges the finalized slices older than the retain period.
+// RunGC purges the finalized slices older than the retain period, the oldest first and at most MaxPurged of them in a call (an
+// update is one transaction of the store). The response says how many it purged; if that is MaxPurged, another call purges the next ones.
 message RunGCRequest {
   int64 retain_nanos = 1;
 }
@@ -219,6 +228,29 @@ message GetStreamProgressResponse {
   // so it is a place where no run of any stream crosses. A reader that wants where a stream is flushed to takes the larger of its
   // `through` and this number: a row that the prefix has reached is deleted, and reads as 0, but the prefix covers it.
   uint64 finalized = 2;
+  // The shards of each stream of the request, in the same order (DESIGN.md 5.9): how many streams a run that starts at or after the slice
+  // `shards_since` is split into when it is flushed; 0 for a stream that is not split. Read in the same transaction as `through`.
+  repeated uint32 shards = 3;
+  repeated uint64 shards_since = 4;
+}
+
+// SetStreamShards says how many shards the streams are to be split into (DESIGN.md 5.9). For each entry the core sets the shard count
+// of the stream and the number of the first slice it applies from: the number the next slice adopted will get, so that it is a
+// place that every replica agrees on; a count of 1 or 0 deletes the row, and a count the stream has already changes nothing. A stream that is
+// named twice has its last count. The worker that leads the shard measures the rates of the streams (it has all of their lines) and says.
+message StreamShardCount {
+  string tenant = 1;
+  uint64 id = 2;
+  uint32 count = 3;
+}
+
+message SetStreamShardsRequest {
+  repeated StreamShardCount streams = 1;
+}
+
+message SetStreamShardsResponse {
+  // How many rows were set, changed or deleted.
+  int32 changed = 1;
 }
 
 // ---------------------------------------------------------------- table rows of the Ingester core
@@ -250,4 +282,11 @@ message Counters {
 message StreamProgress {
   // The number of the slice that holds the last record of the last run of the stream that was flushed; never 0.
   uint64 through = 1;
+}
+
+// StreamShards is the row of a stream that is split: the runs of the stream that start at the slice `since` or after it are cut into
+// `count` shards, each flushed as a stream of its own.
+message StreamShards {
+  uint32 count = 1; // at least 2
+  uint64 since = 2; // never 0
 }

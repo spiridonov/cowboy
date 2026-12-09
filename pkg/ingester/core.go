@@ -41,6 +41,7 @@ import (
 
 	"github.com/spiridonov/cowboy/pkg/coreapis"
 	"github.com/spiridonov/cowboy/pkg/corepb"
+	"github.com/spiridonov/cowboy/pkg/internal/boundedrestore"
 )
 
 // defaultListLimit is how many slices ListSlices returns when the request sets no limit.
@@ -67,6 +68,7 @@ type Core struct {
 	counters *countersTable
 	reports  *reportsTable
 	streams  *streamsTable
+	shards   *shardsTable
 
 	// replica is the replica-local state next to the core (see Attach); it is not part of the replicated state
 	replica atomic.Pointer[replicaRef]
@@ -90,11 +92,12 @@ func NewCore(badgerStore *store.BadgerStore, replicaPrefix []byte, shardLowerBou
 		counters: newCountersTable(replicaPrefix),
 		reports:  newReportsTable(replicaPrefix),
 		streams:  newStreamsTable(replicaPrefix),
+		shards:   newShardsTable(replicaPrefix),
 	}
 }
 
 // AppliedIndex returns the Raft log index of the last update this core committed, which Monstera reads when
-// the replica starts, to skip the entries that Raft replays into a core that already holds them (DESIGN.md M8).
+// the replica starts, to skip the entries that Raft replays into a core that already holds them (DESIGN.md 9.8).
 // The index is written by the same Badger transaction as the update's rows (honey.AppliedStore), so it is exact.
 func (c *Core) AppliedIndex() (uint64, error) {
 	return c.badgerStore.AppliedIndex()
@@ -117,6 +120,7 @@ func (c *Core) snapshotSections() []honey.Section {
 		{Name: "Counters", Table: c.counters},
 		{Name: "Reports", Table: c.reports},
 		{Name: "StreamProgress", Table: c.streams},
+		{Name: "StreamShards", Table: c.shards},
 	}
 }
 
@@ -154,11 +158,17 @@ func (c *Core) Snapshot() monstera.ApplicationCoreSnapshot {
 // Q16).
 func (c *Core) Restore(readers ...io.ReadCloser) error {
 	merge := len(readers) > 1
-	if err := honey.RestoreSnapshot(c.badgerStore.Store(), c.snapshotSections(), c.bounds(), readers...); err != nil {
+	sections, restorer := boundedrestore.Wrap(c.badgerStore.Store(), c.snapshotSections())
+	if err := honey.RestoreSnapshot(c.badgerStore.Store(), sections, c.bounds(), readers...); err != nil {
+		return err
+	}
+	if err := restorer.Flush(); err != nil {
 		return err
 	}
 
-	txn := c.badgerStore.Store().Update() // not an update of the log: it records no index
+	// not updates of the log: they record no index. The reports are reconciled in transactions of their own (a restore of a shard that owes
+	// thousands of marks of slices that are gone makes a row for each), and the rest in one, which writes a few rows.
+	txn := c.badgerStore.Store().Update()
 	defer txn.Discard()
 	counters, err := c.counters.Get(txn)
 	if err != nil {
@@ -168,9 +178,12 @@ func (c *Core) Restore(readers ...io.ReadCloser) error {
 	if err := c.slices.CheckNumbered(txn, next); err != nil {
 		return err
 	}
-	if err := c.reports.reconcile(txn, c.slices, next, merge); err != nil {
+	txn.Discard()
+	if err := c.reports.reconcile(c.badgerStore.Store(), c.slices, next, merge); err != nil {
 		return err
 	}
+	txn = c.badgerStore.Store().Update()
+	defer txn.Discard()
 	prefix, err := c.slices.FinalizedPrefix(txn, next-1)
 	if err != nil {
 		return err
@@ -312,10 +325,14 @@ func (c *Core) AdoptSlices(req *coreapis.AdoptSlicesRequest, log *slog.Logger) (
 // a repeated seq, or a smaller one, finalizes nothing and owes nothing, and moves nothing but
 // the clock. A seq above every slice is fine.
 //
-// It also deletes the progress rows of the streams that the finalized slices have reached: every
-// row whose number is at most the finalized prefix (see FinalizedPrefix), which says nothing the
-// prefix does not. It does so on every call, whether or not the call finalized a slice, so the rows
-// at or below the prefix are gone when it returns.
+// It also deletes the progress rows of the streams that the finalized slices have reached: the
+// rows whose number is at most the finalized prefix (see FinalizedPrefix), which say nothing the
+// prefix does not. It does so on every call, whether or not the call finalized a slice, the lowest
+// numbers first and at most corepb.MaxRowsDeleted in a call, because an update is one transaction of
+// the store and a shard that was behind can have more rows than one takes. The response says how many
+// it deleted: when that is the most, a call with the same seq deletes the next rows, and the rows at or
+// below the prefix are gone when a call deletes fewer. It finalizes at most corepb.MaxFinalized slices, the first ones: the response says
+// how many, and when that is the most, a call with the same seq finalizes the next ones.
 func (c *Core) FinalizeThrough(req *coreapis.FinalizeThroughRequest, log *slog.Logger) (*coreapis.FinalizeThroughResponse, error) {
 	txn := c.badgerStore.Update(req.Index)
 	defer txn.Discard()
@@ -324,7 +341,7 @@ func (c *Core) FinalizeThrough(req *coreapis.FinalizeThroughRequest, log *slog.L
 	if err != nil {
 		return nil, err
 	}
-	due, err := c.slices.UnfinalizedThrough(txn, req.Payload.Seq)
+	due, err := c.slices.UnfinalizedThrough(txn, req.Payload.Seq, corepb.MaxFinalized)
 	if err != nil {
 		return nil, err
 	}
@@ -340,7 +357,8 @@ func (c *Core) FinalizeThrough(req *coreapis.FinalizeThroughRequest, log *slog.L
 	if err != nil {
 		return nil, err
 	}
-	if _, err := c.streams.DeleteThrough(txn, prefix); err != nil {
+	deleted, err := c.streams.DeleteThrough(txn, prefix, corepb.MaxRowsDeleted)
+	if err != nil {
 		return nil, err
 	}
 
@@ -349,7 +367,7 @@ func (c *Core) FinalizeThrough(req *coreapis.FinalizeThroughRequest, log *slog.L
 	}
 
 	return &coreapis.FinalizeThroughResponse{
-		Payload: &corepb.FinalizeThroughResponse{Finalized: int32(len(due))},
+		Payload: &corepb.FinalizeThroughResponse{Finalized: int32(len(due)), RowsDeleted: int32(deleted)},
 	}, nil
 }
 
@@ -484,17 +502,72 @@ func (c *Core) GetStreamProgress(req *coreapis.GetStreamProgressRequest, log *sl
 	}
 
 	through := make([]uint64, len(p.Streams))
+	shards := make([]uint32, len(p.Streams))
+	since := make([]uint64, len(p.Streams))
 	for i, ref := range p.Streams {
 		n, _, err := c.streams.Get(txn, ref.GetTenant(), ref.GetId())
 		if err != nil {
 			return nil, err
 		}
 		through[i] = n
+		row, err := c.shards.Get(txn, ref.GetTenant(), ref.GetId())
+		if err != nil {
+			return nil, err
+		}
+		if row != nil {
+			shards[i], since[i] = row.Count, row.Since
+		}
 	}
 
 	return &coreapis.GetStreamProgressResponse{
-		Payload: &corepb.GetStreamProgressResponse{Through: through, Finalized: prefix},
+		Payload: &corepb.GetStreamProgressResponse{Through: through, Finalized: prefix, Shards: shards, ShardsSince: since},
 	}, nil
+}
+
+// SetStreamShards says how many shards streams are split into (DESIGN.md 5.9). The count applies to the runs that start at the next slice the core
+// adopts or after it, which is the number every replica reads the same, so the runs cut from a stream's records are the same on every
+// replica. A count of 1 or 0 deletes the row, and the count a stream has already changes nothing. A stream named twice has its last count. It
+// moves the clock to req.Now if that is later, as every update does.
+func (c *Core) SetStreamShards(req *coreapis.SetStreamShardsRequest, log *slog.Logger) (*coreapis.SetStreamShardsResponse, error) {
+	p := req.Payload
+
+	txn := c.badgerStore.Update(req.Index)
+	defer txn.Discard()
+
+	counters, err := c.counters.Advance(txn, req.Now)
+	if err != nil {
+		return nil, err
+	}
+	since := nextSeq(counters)
+
+	type stream struct {
+		tenant string
+		id     uint64
+	}
+	last := make(map[stream]uint32, len(p.Streams))
+	var order []stream
+	for _, s := range p.Streams {
+		k := stream{s.Tenant, s.Id}
+		if _, named := last[k]; !named {
+			order = append(order, k)
+		}
+		last[k] = s.Count
+	}
+	changed := int32(0)
+	for _, k := range order {
+		moved, err := c.shards.Set(txn, k.tenant, k.id, last[k], since)
+		if err != nil {
+			return nil, err
+		}
+		if moved {
+			changed++
+		}
+	}
+
+	if err := txn.Commit(); err != nil {
+		return nil, err
+	}
+	return &coreapis.SetStreamShardsResponse{Payload: &corepb.SetStreamShardsResponse{Changed: changed}}, nil
 }
 
 // ---------------------------------------------------------------- reports
@@ -629,7 +702,10 @@ func (c *Core) ListSlices(req *coreapis.ListSlicesRequest, log *slog.Logger) (*c
 // the old marks let the object be deleted), so the path stays until the last mark is
 // acknowledged (see AckReports). With no mark owed, an object that is listed again is adopted
 // again as a new slice. The reports are not touched: they are a table of their own, and the
-// marks of a purged slice are owed until they are acknowledged.
+// marks of a purged slice are owed until they are acknowledged. It purges the oldest first and at most
+// corepb.MaxPurged in a call (an update is one transaction of the store, and a shard that was behind has
+// more finalized slices than one takes at once): the response says how many it purged, and when that is the
+// most, another call purges the next ones.
 func (c *Core) RunGC(req *coreapis.RunGCRequest, log *slog.Logger) (*coreapis.RunGCResponse, error) {
 	retain := req.Payload.RetainNanos
 
@@ -647,7 +723,7 @@ func (c *Core) RunGC(req *coreapis.RunGCRequest, log *slog.Logger) (*coreapis.Ru
 	// retain period are a prefix of it.
 	var purge []uint64
 	err = c.slices.EachFinalized(txn, func(finalizedAt int64, seq uint64) (bool, error) {
-		if counters.Clock-finalizedAt < retain {
+		if counters.Clock-finalizedAt < retain || len(purge) >= corepb.MaxPurged {
 			return false, nil
 		}
 		purge = append(purge, seq)

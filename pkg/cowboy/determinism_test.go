@@ -16,7 +16,7 @@ import (
 	"github.com/spiridonov/cowboy/pkg/workers"
 )
 
-// The flush is a function of the replicated state (DESIGN.md 5.5, D27): every replica of an Ingester shard cuts the lines of a stream
+// The flush is a function of the replicated state (DESIGN.md 5.5): every replica of an Ingester shard cuts the lines of a stream
 // into the same runs and builds the same chunks, whoever flushes and whenever, and a replica that starts from an empty store at
 // the core's finalized prefix cuts the same runs as the ones that have been there all along. The tests here look at that from
 // outside, in a clustered system with three replicas per shard: the chunks the Indexer holds and the objects in the bucket.

@@ -1,0 +1,24 @@
+# The configuration of the query side of the gateway (`--query-config`). The gateway runs Loki's own query frontend and querier in the one process
+# (DESIGN.md, 5.8), so this file has the sections and the keys of Loki's configuration file, and what it does not set is Loki's default: queries
+# are split by 1 hour and cut into shards of 600 MB, 32 parts of a query run at once, a query reads 5,000 lines at most, and so on. Uncomment to try.
+#
+# limits_config:
+#   split_queries_by_interval: 1h          # a range is cut into parts of this length, which run in parallel; 0 turns splitting off
+#   tsdb_max_bytes_per_shard: 600MB        # a part is cut into shards of this many bytes (by the Indexer's statistics); 1B makes a shard of every range of streams
+#   max_query_parallelism: 32              # parts and shards of one query that run at once
+#   max_query_series: 500
+#   max_entries_limit_per_query: 5000
+#
+# query_range:
+#   parallelise_shardable_queries: true    # query sharding, off with false
+#   max_retries: 5
+#   align_queries_with_step: false
+#
+# querier:
+#   max_concurrent: 4
+#   engine:
+#     max_look_back_period: 30s
+#
+# store:
+#   max_chunk_batch_size: 50               # chunks a query opens at once (Loki's store.max-chunk-batch-size)
+#   max_parallel_get_chunk: 150            # chunk objects one fetch reads at once

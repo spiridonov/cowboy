@@ -7,14 +7,12 @@ import (
 	"time"
 
 	"github.com/spiridonov/cowboy/pkg/distributor"
-	"github.com/spiridonov/cowboy/pkg/querier"
 	"github.com/spiridonov/cowboy/pkg/structmeta"
 )
 
-// Handler orchestrates the Distributor and the Querier for the HTTP layer.
+// Handler hands the pushes of the HTTP layer to the Distributor.
 type Handler struct {
 	Distributor *distributor.Distributor
-	Querier     *querier.Querier
 	Now         func() time.Time
 }
 
@@ -41,17 +39,6 @@ func (h *Handler) Push(ctx context.Context, tenant string, streams []distributor
 	pushedBytes.WithLabelValues("meta").Add(float64(metaBytes))
 	pushedLines.Add(float64(lines))
 	return h.Distributor.Push(ctx, tenant, streams)
-}
-
-// QueryRange parses the LogQL of the request and runs it.
-func (h *Handler) QueryRange(ctx context.Context, tenant string, r *QueryRangeRequest) ([]querier.Stream, error) {
-	ms, fs, err := querier.ParseQuery(r.Query)
-	if err != nil {
-		return nil, validationError{err}
-	}
-	return h.Querier.Select(ctx, querier.Query{
-		Tenant: tenant, Matchers: ms, Filters: fs, Start: r.Start, End: r.End, Limit: r.Limit, Backward: r.Backward,
-	})
 }
 
 // statusOf maps an error to an HTTP status code.

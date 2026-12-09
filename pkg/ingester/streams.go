@@ -129,10 +129,10 @@ func (t *streamsTable) Raise(txn *store.Txn, tenant string, id uint64, through u
 	return true, t.byThrough.Add(txn, throughKey(through, tenant, id))
 }
 
-// DeleteThrough deletes every row whose number is at most prefix, the row and its index entry, and returns how
-// many. It reads the index from the start, in order, up to the first number above prefix, so it costs what it
-// deletes, and what it deletes does not depend on anything but the rows.
-func (t *streamsTable) DeleteThrough(txn *store.Txn, prefix uint64) (int, error) {
+// DeleteThrough deletes the rows whose number is at most prefix, the row and its index entry, the lowest numbers first and at most limit of
+// them, and returns how many. It reads the index from the start, in order, up to the first number above prefix or the limit, so it costs what
+// it deletes, and what it deletes does not depend on anything but the rows.
+func (t *streamsTable) DeleteThrough(txn *store.Txn, prefix uint64, limit int) (int, error) {
 	type row struct {
 		through uint64
 		tenant  string
@@ -144,7 +144,7 @@ func (t *streamsTable) DeleteThrough(txn *store.Txn, prefix uint64) (int, error)
 		if err != nil {
 			return false, fmt.Errorf("ingester stream progress index: %w", err)
 		}
-		if through > prefix {
+		if through > prefix || len(due) >= limit {
 			return false, nil
 		}
 		due = append(due, row{through, tenant, id})
@@ -189,6 +189,6 @@ func (t *streamsTable) reconcile(txn *store.Txn, prefix uint64, last uint64) err
 	if above != nil {
 		return above
 	}
-	_, err = t.DeleteThrough(txn, prefix)
+	_, err = t.DeleteThrough(txn, prefix, corepb.MaxRowsDeleted) // as an update does: the rows that are left say nothing the prefix does not, and the next FinalizeThrough deletes them
 	return err
 }
